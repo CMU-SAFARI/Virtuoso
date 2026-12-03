@@ -172,3 +172,9 @@ The RTL (Chisel sources, the `sbt_builder` image, the yosys synthesis flow) and 
 native VA→PA mapping microbenchmarks are **not** included — the `revelator_auxiliary/`
 tree was removed. Area and static-power numbers cannot be reproduced from this
 branch alone.
+
+A separate, later RTL proof-of-concept **is** included in
+[`revelator_rtl/`](../revelator_rtl/README.md): a SystemVerilog speculation engine,
+a standalone MMU testbench, and an integration into the BOOM out-of-order core with
+bare-metal kernels. It is independent of the Chisel implementation above, has not
+been synthesised, and does not reproduce the paper's figures.

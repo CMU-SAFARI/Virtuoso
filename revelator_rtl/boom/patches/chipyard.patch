@@ -1,0 +1,40 @@
+diff --git a/generators/chipyard/src/main/scala/config/BoomConfigs.scala b/generators/chipyard/src/main/scala/config/BoomConfigs.scala
+index 8580215..1192b91 100644
+--- a/generators/chipyard/src/main/scala/config/BoomConfigs.scala
++++ b/generators/chipyard/src/main/scala/config/BoomConfigs.scala
+@@ -20,6 +20,35 @@ class LargeBoomV3Config extends Config(
+   new chipyard.config.WithSystemBusWidth(128) ++
+   new chipyard.config.AbstractConfig)
+ 
++// Revelator PoC: Large BOOM + speculation engine + ~80 extra cycles of DRAM latency.
++// Baseline and Revelator runs use the same build; +revelator_en=0 disables the engine.
++class RevelatorLargeBoomV3Config extends Config(
++  new boom.v3.common.WithRevelator ++
++  new Config((site, here, up) => { case freechips.rocketchip.subsystem.MemPortExtraLatency => 40 }) ++
++  new boom.v3.common.WithNLargeBooms(1) ++
++  new chipyard.config.WithSystemBusWidth(128) ++
++  new chipyard.config.AbstractConfig)
++
++// Revelator PoC on a 4-wide Mega BOOM: 16 L1 miss slots, 2 GB memory, ~80 extra cycles of DRAM latency,
++// and a pool of 8 independent page-table walkers for the DTLB (+walkers=N uses N of them).
++// Run-time knobs: +revelator_en, +revelator_early, +revelator_l2, +revelator_tiers, +revelator_filter, +revelator_thresh.
++class RevelatorMegaBoomV3Config extends Config(
++  new boom.v3.common.WithRevelatorMLP(16, 8) ++
++  new Config((site, here, up) => { case freechips.rocketchip.subsystem.MemPortExtraLatency => 40 }) ++
++  new freechips.rocketchip.subsystem.WithExtMemSize(BigInt(1) << 31) ++
++  new boom.v3.common.WithNMegaBooms(1) ++
++  new chipyard.config.WithSystemBusWidth(128) ++
++  new chipyard.config.AbstractConfig)
++
++// Same core with BOOM's stock single, shared page-table walker (no walker pool).
++class RevelatorStockWalkerMegaBoomV3Config extends Config(
++  new boom.v3.common.WithRevelatorMLP(16, 0) ++
++  new Config((site, here, up) => { case freechips.rocketchip.subsystem.MemPortExtraLatency => 40 }) ++
++  new freechips.rocketchip.subsystem.WithExtMemSize(BigInt(1) << 31) ++
++  new boom.v3.common.WithNMegaBooms(1) ++
++  new chipyard.config.WithSystemBusWidth(128) ++
++  new chipyard.config.AbstractConfig)
++
+ class MegaBoomV3Config extends Config(
+   new boom.v3.common.WithNMegaBooms(1) ++                           // mega boom config
+   new chipyard.config.WithSystemBusWidth(128) ++

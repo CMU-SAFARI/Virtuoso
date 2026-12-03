@@ -1,0 +1,9 @@
+# The repository-wide .gitignore excludes *.log and *.csv; here they are the released data.
+!*.log
+!*.csv
+# build products
+/obj_dir/
+/build/
+*.riscv
+*.bin
+__pycache__/

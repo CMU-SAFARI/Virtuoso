@@ -30,6 +30,11 @@ walkthrough** at [`docs/revelator_walkthrough.html`](docs/revelator_walkthrough.
 **[`docs/revelator.md`](docs/revelator.md)** — every engine, allocator, exception
 handler, config and knob.
 
+There is also an **RTL proof-of-concept** in [`revelator_rtl/`](revelator_rtl/README.md):
+the speculation engine in SystemVerilog, standalone and integrated into the BOOM
+out-of-order core. It is independent of the simulation artifact and is not needed to
+reproduce the paper's results.
+
 > The TRAIL TLB prefetcher's *implementation* is still on this branch, because
 > Revelator shares its MimicOS and memory-management infrastructure. TRAIL's
 > artifact-evaluation harness is not: that lives on the `trail-artifact-release`
@@ -42,6 +47,7 @@ handler, config and knob.
 - [Artifact Evaluation — Revelator](experiments/ae/README.md)
 - [Revelator code walkthrough](docs/revelator_walkthrough.html)
 - [Revelator component map](docs/revelator.md)
+- [Revelator RTL proof-of-concept](revelator_rtl/README.md)
 - [Key Features](#key-features)
 - [Repository Structure](#repository-structure)
 - [Prerequisites](#prerequisites)
@@ -182,6 +188,7 @@ Virtuoso/
 │   ├── apply_ramulator2_mimicos.sh  # Ramulator2 + MimicOS patch script
 │   └── ramulator2_mimicos.patch     # The patch file
 │
+├── revelator_rtl/               # Revelator RTL proof-of-concept (standalone + BOOM integration)
 ├── vma_infer/                   # VMA inference tool (infers VMAs from traces)
 ├── tools/                       # Analysis and mini-simulation tools
 └── docs/                        # Documentation

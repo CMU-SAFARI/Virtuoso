@@ -1,0 +1,7 @@
+RESULT bench=gups chains=1 n=4000 cycles=402973 insts=88024 chk=1897d1c4cc0
+%Warning: System has stack size 8192 kb which may be too small; suggest 'ulimit -c 15466' or larger
+[UART] UART0 is here (stdin/stdout).
+- chipyard/sims/verilator/generated-src/chipyard.harness.TestHarness.RevelatorFastHitMegaBoomV3Config/gen-collateral/TestDriver.v:158: Verilog $finish
+REVELATOR_STATS walks=4006 data_issued=10397 data_covered=3721 pte_issued=3972 inval=7483 tier_en=111 mon_walks=4006 mon_walk_cycles=384625
+REVELATOR_EARLY accepts=3998 issued=14466 drops=0
+exit=0

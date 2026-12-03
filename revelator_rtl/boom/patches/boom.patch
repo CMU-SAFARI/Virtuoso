@@ -1,0 +1,1175 @@
+diff --git a/src/main/resources/vsrc/revelator/city_hash16.sv b/src/main/resources/vsrc/revelator/city_hash16.sv
+new file mode 100644
+index 00000000..b2131f30
+--- /dev/null
++++ b/src/main/resources/vsrc/revelator/city_hash16.sv
+@@ -0,0 +1,59 @@
++// CityHash64 specialised to a fixed 16-byte key {w1, w0} (the 8..16 byte path),
++// pipelined into 3 stages. The OS model in tb/ computes the identical function.
++module city_hash16 (
++  input  logic        clk,
++  input  logic        rst,
++  input  logic        in_valid,
++  input  logic [63:0] w0,
++  input  logic [63:0] w1,
++  output logic        out_valid,
++  output logic [63:0] out
++);
++  // @kanellok: three pipeline stages because of the three 64-bit multiplies in a row -- that
++  // is what I guessed would be needed for timing, I have not synthesised it. Fun question for
++  // later: do we even need CityHash-quality mixing here? The allocator only needs "spread VPNs
++  // over frames, differently per seed". A xor-fold or a single multiply might do, and would
++  // make the hash a 1-cycle affair. Worth a quick collision experiment in mkimg.py first!
++  localparam logic [63:0] K2  = 64'h9ae16a3b2f90404f;
++  localparam logic [63:0] MUL = K2 + 64'd32;  // k2 + len*2, len = 16
++
++  function automatic logic [63:0] rotr(input logic [63:0] x, input int unsigned s);
++    return (x >> s) | (x << (64 - s));
++  endfunction
++
++  // stage 1
++  logic [63:0] a0, c0, d0, c1, d1;
++  logic        v1;
++  always_comb begin
++    a0 = w0 + K2;
++    c0 = rotr(w1, 37) * MUL + a0;
++    d0 = (rotr(a0, 25) + w1) * MUL;
++  end
++
++  // stage 2
++  logic [63:0] x0, x2, d2;
++  logic        v2;
++  always_comb begin
++    x0 = (c1 ^ d1) * MUL;
++    x0 = x0 ^ (x0 >> 47);
++  end
++
++  // stage 3
++  logic [63:0] y0;
++  always_comb begin
++    y0 = (d2 ^ x2) * MUL;
++    y0 = y0 ^ (y0 >> 47);
++    y0 = y0 * MUL;
++  end
++
++  always_ff @(posedge clk) begin
++    if (rst) begin
++      v1 <= 1'b0; v2 <= 1'b0; out_valid <= 1'b0;
++    end else begin
++      v1 <= in_valid; v2 <= v1; out_valid <= v2;
++    end
++    c1 <= c0; d1 <= d0;
++    x2 <= x0; d2 <= d1;
++    out <= y0;
++  end
++endmodule
+diff --git a/src/main/resources/vsrc/revelator/spec_early.sv b/src/main/resources/vsrc/revelator/spec_early.sv
+new file mode 100644
+index 00000000..b4d4fafc
+--- /dev/null
++++ b/src/main/resources/vsrc/revelator/spec_early.sv
+@@ -0,0 +1,143 @@
++// Revelator early speculation path.
++//
++// spec_engine speculates when a page-table walk *starts*. On a core with a single,
++// blocking page-table walker (e.g. BOOM) TLB misses queue up behind each other, so
++// that is too late: the walker itself becomes the bottleneck. This module speculates
++// at TLB-miss *detection* time instead, for every missing VPN, whether or not the
++// walker is free: it hashes the VPN and queues prefetches for the hashed leaf-PTE line
++// and the data candidates. When the walk for that VPN eventually runs, its leaf PTE is
++// (being) cached, and the data line is already on its way.
++//
++// Stateless with respect to walks: no invalidation and no resolution tracking. The
++// speculation-degree filter decisions (tier_en / pte_en) come from spec_engine.
++module spec_early #(
++  parameter int PPN_W = 28,
++  parameter int PA_W  = 40,
++  parameter int NT    = 3,
++  parameter int QD    = 16,   // pending-request queue depth
++  parameter int RD    = 32    // recently-speculated VPN filter entries
++) (
++  input  logic              clk,
++  input  logic              rst,
++
++  input  logic              cfg_data_en,
++  input  logic              cfg_pte_en,
++  input  logic [1:0]        cfg_ntiers,
++  input  logic [NT-1:0]     tier_en,
++  input  logic              pte_en,
++  input  logic [15:0]       cfg_pid,
++  input  logic [PPN_W-1:0]  cfg_ppn_mask,
++  input  logic [PPN_W-1:0]  cfg_ppn_base,
++
++  input  logic              miss_valid,   // a TLB lookup missed this cycle
++  input  logic [35:0]       miss_vpn,
++  input  logic [11:0]       miss_off,
++
++  input  logic              port_free,
++  output logic              req_valid,
++  output logic [PA_W-1:0]   req_addr
++);
++  localparam logic [31:0] PT_SEED = 32'h5054_5054;
++  localparam int QW = $clog2(QD);
++  localparam int RW = $clog2(RD);
++
++  // @kanellok: this little module exists because of a surprise. Speculating when the *walk*
++  // starts sounded right on paper, but on a core where walks queue behind each other the walk
++  // start is already too late -- the miss has been sitting there for a while. So: speculate the
++  // moment the TLB says "miss", whoever gets walked first. The 32-entry list below just stops
++  // us from firing again for a VPN we hashed a moment ago (retries hit the TLB over and over).
++  // 32 was picked by feel; it never overflowed in the runs, but I did not sweep it.
++  // ---------------------------------------------------------- recent-VPN filter
++  logic [RD-1:0]  rec_v;
++  logic [35:0]    rec_vpn [RD];
++  logic [RW-1:0]  rec_ptr;
++  logic           rec_hit;
++  always_comb begin
++    rec_hit = 1'b0;
++    for (int i = 0; i < RD; i++) if (rec_v[i] && rec_vpn[i] == miss_vpn) rec_hit = 1'b1;
++  end
++  wire accept = miss_valid && !rec_hit && (cfg_data_en || cfg_pte_en);
++
++  // ---------------------------------------------------------- hash pipeline (3 stages)
++  logic [63:0]   h [NT];
++  logic [63:0]   hpt;
++  logic [NT-1:0] hv;
++  /* verilator lint_off UNUSED */
++  logic          hptv;
++  /* verilator lint_on UNUSED */
++  for (genvar i = 0; i < NT; i++) begin : g_hash
++    city_hash16 u_h (.clk, .rst, .in_valid(accept), .w0({28'b0, miss_vpn}),
++                     .w1({cfg_pid, 16'b0, 32'(i + 1)}), .out_valid(hv[i]), .out(h[i]));
++  end
++  city_hash16 u_hpt (.clk, .rst, .in_valid(accept), .w0({37'b0, miss_vpn[35:9]}),
++                     .w1({cfg_pid, 16'b0, PT_SEED}), .out_valid(hptv), .out(hpt));
++
++  logic [8:0]  idx_q [3];   // leaf PTE index (vpn[8:0]) travelling with the hash
++  logic [11:0] off_q [3];
++  always_ff @(posedge clk) begin
++    idx_q[0] <= miss_vpn[8:0]; off_q[0] <= miss_off;
++    idx_q[1] <= idx_q[0];      off_q[1] <= off_q[0];
++    idx_q[2] <= idx_q[1];      off_q[2] <= off_q[1];
++  end
++
++  // @kanellok: one address per cycle goes out, PTE line first, then tier 1, 2, 3. If the queue
++  // is full we just drop the newcomer (see st_drop) -- it is speculation, nobody gets hurt.
++  // Maybe nicer: drop the *oldest* instead, since a stale guess is worth less than a fresh one?
++  // ---------------------------------------------------------- pending queue + serialiser
++  logic [QD-1:0][NT:0][PA_W-1:0] q_addr;   // [0] = PTE line, [1..NT] = data candidates
++  logic [QD-1:0][NT:0]           q_pend;
++  logic [QW-1:0]   q_head, q_tail;
++  logic [QW:0]     q_cnt;
++  wire             q_full  = (q_cnt == (QW+1)'(QD));
++  wire             q_empty = (q_cnt == '0);
++
++  logic [NT:0] new_pend;
++  always_comb begin
++    new_pend[0] = cfg_pte_en && pte_en;
++    for (int i = 0; i < NT; i++)
++      new_pend[i+1] = cfg_data_en && (i < int'(cfg_ntiers)) && tier_en[i];
++  end
++  wire push = hv[0] && !q_full && (|new_pend);
++
++  logic [$clog2(NT+1)-1:0] sel;
++  always_comb begin
++    sel = '0;
++    for (int i = NT; i >= 0; i--) if (q_pend[q_head][i]) sel = i[$clog2(NT+1)-1:0];
++  end
++  assign req_valid = port_free && !q_empty;
++  assign req_addr  = q_addr[q_head][sel];
++  wire last = (q_pend[q_head] & ~((NT+1)'(1) << sel)) == '0;
++  wire pop  = req_valid && last;
++
++  logic [63:0] st_accept, st_issued, st_drop;
++  always_ff @(posedge clk) begin
++    if (rst) begin
++      rec_v <= '0; rec_ptr <= '0;
++      q_head <= '0; q_tail <= '0; q_cnt <= '0;
++      st_accept <= '0; st_issued <= '0; st_drop <= '0;
++    end else begin
++      if (accept) begin
++        rec_v[rec_ptr] <= 1'b1; rec_vpn[rec_ptr] <= miss_vpn; rec_ptr <= rec_ptr + 1'b1;
++        st_accept <= st_accept + 1;
++      end
++      if (hv[0] && q_full) st_drop <= st_drop + 1;
++      if (push) begin
++        q_addr[q_tail][0] <= {cfg_ppn_base + (hpt[PPN_W-1:0] & cfg_ppn_mask), idx_q[2], 3'b0};
++        for (int i = 0; i < NT; i++)
++          q_addr[q_tail][i+1] <= {cfg_ppn_base + (h[i][PPN_W-1:0] & cfg_ppn_mask), off_q[2]};
++        q_pend[q_tail] <= new_pend;
++        q_tail <= q_tail + 1'b1;
++      end
++      if (req_valid) begin
++        q_pend[q_head][sel] <= 1'b0;
++        st_issued <= st_issued + 1;
++        if (last) q_head <= q_head + 1'b1;
++      end
++      q_cnt <= q_cnt + (QW+1)'(push) - (QW+1)'(pop);
++    end
++  end
++
++`ifndef SYNTHESIS
++  final $display("REVELATOR_EARLY accepts=%0d issued=%0d drops=%0d", st_accept, st_issued, st_drop);
++`endif
++endmodule
+diff --git a/src/main/resources/vsrc/revelator/spec_engine.sv b/src/main/resources/vsrc/revelator/spec_engine.sv
+new file mode 100644
+index 00000000..e2217ac9
+--- /dev/null
++++ b/src/main/resources/vsrc/revelator/spec_engine.sv
+@@ -0,0 +1,270 @@
++// Revelator speculation engine.
++//
++// On an L2 TLB miss (start), recomputes the OS allocator's hashes:
++//   data tier i : PPN_i  = CityHash(VPN, PID, seed_i)      & ppn_mask   (i = 0..NT-1)
++//   leaf PT     : PT_PPN = CityHash(VPN >> 9, PID, PT_SEED) & ppn_mask
++// and issues speculative fetches (PTE cache line, then data candidates in tier order)
++// on the memory port whenever the page-table walker is not using it.
++//
++// When the walk resolves, every issued address that turned out wrong is invalidated
++// (address log -> INVAL requests), and per-tier tmatch counters feed the
++// speculation-degree filter (memory-utilisation monitor): a tier whose share of
++// resolved walks in the last 256-walk epoch is below cfg_thresh is not speculated on.
++module spec_engine #(
++  parameter int PPN_W = 28,
++  parameter int PA_W  = 40,
++  parameter int NT    = 3
++) (
++  input  logic              clk,
++  input  logic              rst,
++
++  input  logic              cfg_data_en,
++  input  logic              cfg_pte_en,
++  input  logic              cfg_filter_en,
++  input  logic              cfg_pte_nofilter,  // true leaf-PT frame not observable: never filter PTE speculation
++  input  logic [1:0]        cfg_ntiers,
++  input  logic [15:0]       cfg_pid,
++  input  logic [PPN_W-1:0]  cfg_ppn_mask,
++  input  logic [PPN_W-1:0]  cfg_ppn_base,   // first frame of the hash-allocated pool
++  input  logic [8:0]        cfg_thresh,
++
++  input  logic              mon_start,    // pulse: any walk begins (statistics only)
++  input  logic              start,        // pulse: TLB miss, walk begins
++  input  logic [35:0]       vpn,
++  input  logic [11:0]       off,
++  input  logic              leaf_issued,  // walker has already requested the leaf PTE
++  input  logic              pt_base_valid,
++  input  logic [PPN_W-1:0]  pt_base,      // true leaf page-table frame
++  input  logic              resolve,      // pulse: walk done
++  input  logic [PPN_W-1:0]  true_ppn,
++
++  input  logic              port_free,
++  output logic              req_valid,
++  output logic              req_inval,    // 0: speculative fetch, 1: invalidate
++  output logic [PA_W-1:0]   req_addr,
++  output logic              busy,
++
++  output logic [63:0]       st_walks,
++  output logic [63:0]       st_data_issued,
++  output logic [63:0]       st_data_covered,
++  output logic [63:0]       st_pte_issued,
++  output logic [63:0]       st_pte_correct,
++  output logic [63:0]       st_inval,
++  output logic [NT-1:0]     dbg_tier_en,
++  output logic              dbg_pte_en,
++  output logic              dbg_hv,
++  output logic [35:0]       dbg_vpn,
++  output logic [NT*PPN_W-1:0] dbg_cand,
++  output logic [PPN_W-1:0]  dbg_ptc
++);
++  localparam logic [31:0] PT_SEED = 32'h5054_5054;
++
++  // ------------------------------------------------------------ hash units
++  logic [63:0] h   [NT];
++  logic [63:0] hpt;
++  logic [NT-1:0] hvalid;
++  /* verilator lint_off UNUSED */
++  logic        hpt_valid;
++  /* verilator lint_on UNUSED */
++
++  for (genvar i = 0; i < NT; i++) begin : g_hash
++    city_hash16 u_h (
++      .clk, .rst, .in_valid(start),
++      .w0({28'b0, vpn}),
++      .w1({cfg_pid, 16'b0, 32'(i + 1)}),
++      .out_valid(hvalid[i]), .out(h[i])
++    );
++  end
++  city_hash16 u_hpt (
++    .clk, .rst, .in_valid(start),
++    .w0({37'b0, vpn[35:9]}),
++    .w1({cfg_pid, 16'b0, PT_SEED}),
++    .out_valid(hpt_valid), .out(hpt)
++  );
++
++  // ------------------------------------------------------------ state
++  logic              active, hv, res_pend;
++  logic [35:0]       vpn_q;
++  logic [11:0]       off_q;
++  logic [PPN_W-1:0]  cand [NT];
++  logic [PPN_W-1:0]  ptc;
++  logic [NT-1:0]     pend, issued, inv;
++  logic              pend_pte, issued_pte, inv_pte;
++  logic [PPN_W-1:0]  true_q, ptb_q;
++  logic              ptb_v;
++
++  // @kanellok: the filter below is deliberately dumb: per tier, "were you the right answer
++  // often enough in the last 256 walks?". It fixed the 3-tier slowdowns on BOOM, but it only
++  // looks at accuracy. The cases that still lose (lots of walkers, 50% full pool) lose because
++  // the core is already overlapping everything, so even a 39%-accurate tier 1 is mostly noise.
++  // Idea to try: make the threshold depend on how busy the miss slots / bus are -- speculate
++  // freely when the memory system is idle, get picky when it is saturated.
++  // degree filter
++  logic [NT-1:0]     en_tier;
++  logic              en_pte;
++  logic [8:0]        cnt_tier [NT];
++  logic [8:0]        cnt_pte;
++  logic [7:0]        epoch;
++
++  wire [NT-1:0] eff_tier = cfg_filter_en ? en_tier : '1;
++  wire          eff_pte  = (cfg_filter_en && !cfg_pte_nofilter) ? en_pte : 1'b1;
++
++  // new candidates (cycle the hashes come out)
++  logic [PPN_W-1:0] ncand [NT];
++  logic [NT-1:0]    npend;
++  always_comb begin
++    for (int i = 0; i < NT; i++) ncand[i] = cfg_ppn_base + (h[i][PPN_W-1:0] & cfg_ppn_mask);
++    for (int i = 0; i < NT; i++) begin
++      npend[i] = cfg_data_en && (i < int'(cfg_ntiers)) && eff_tier[i];
++      for (int j = 0; j < i; j++)
++        if (ncand[j] == ncand[i]) npend[i] = 1'b0;   // duplicate candidate
++    end
++  end
++
++  // tmatch logic at resolution
++  logic [NT-1:0] tmatch, fmatch;
++  logic          pt_match;
++  always_comb begin
++    for (int i = 0; i < NT; i++) tmatch[i] = (cand[i] == true_q);
++    fmatch = tmatch & (~tmatch + 1'b1);
++    pt_match    = ptb_v && (ptc == ptb_q);
++  end
++
++  // ------------------------------------------------------------ port requests
++  wire can_issue = port_free && hv && active && !res_pend && !resolve;
++  wire do_resolve = res_pend && hv;
++
++  logic [$clog2(NT+1)-1:0] sel;
++  logic                    sel_v;
++  always_comb begin
++    sel = '0; sel_v = 1'b0;
++    for (int i = NT - 1; i >= 0; i--) if (pend[i]) begin sel = i[$clog2(NT+1)-1:0]; sel_v = 1'b1; end
++  end
++  logic [$clog2(NT+1)-1:0] isel;
++  logic                    isel_v;
++  always_comb begin
++    isel = '0; isel_v = 1'b0;
++    for (int i = NT - 1; i >= 0; i--) if (inv[i]) begin isel = i[$clog2(NT+1)-1:0]; isel_v = 1'b1; end
++  end
++
++  wire issue_pte  = can_issue && pend_pte && !leaf_issued;
++  wire issue_data = can_issue && !issue_pte && sel_v;
++  // @kanellok: these invalidations work nicely in the standalone model (about half of the wrong
++  // fetches get cancelled before the line arrives). In BOOM they are simply dropped, because
++  // there is no clean way to cancel an in-flight miss. If we ever want the full win on a real
++  // core, this is probably the first thing to build properly.
++  wire inval_pte  = port_free && !active && inv_pte;
++  wire inval_data = port_free && !active && !inv_pte && isel_v;
++
++  always_comb begin
++    req_valid = issue_pte | issue_data | inval_pte | inval_data;
++    req_inval = inval_pte | inval_data;
++    req_addr  = '0;
++    if (issue_pte || inval_pte) req_addr = {ptc, vpn_q[8:0], 3'b0};
++    else if (issue_data)        req_addr = {cand[sel[$clog2(NT)-1:0]], off_q};
++    else if (inval_data)        req_addr = {cand[isel[$clog2(NT)-1:0]], off_q};
++  end
++
++  assign busy = active | (|inv) | inv_pte;
++
++  // ------------------------------------------------------------ sequential
++  always_ff @(posedge clk) begin
++    if (rst) begin
++      active <= 1'b0; hv <= 1'b0; res_pend <= 1'b0; ptb_v <= 1'b0;
++      pend <= '0; issued <= '0; inv <= '0;
++      pend_pte <= 1'b0; issued_pte <= 1'b0; inv_pte <= 1'b0;
++      en_tier <= '1; en_pte <= 1'b1; cnt_pte <= '0; epoch <= '0;
++      for (int i = 0; i < NT; i++) cnt_tier[i] <= '0;
++      st_walks <= '0; st_data_issued <= '0; st_data_covered <= '0;
++      st_pte_issued <= '0; st_pte_correct <= '0; st_inval <= '0;
++    end else begin
++      if (start) begin
++        active <= 1'b1; hv <= 1'b0; res_pend <= 1'b0; ptb_v <= 1'b0;
++        vpn_q <= vpn; off_q <= off;
++        pend <= '0; issued <= '0; pend_pte <= 1'b0; issued_pte <= 1'b0;
++      end
++
++      if (hvalid[0]) begin
++        hv <= 1'b1;
++        for (int i = 0; i < NT; i++) cand[i] <= ncand[i];
++        ptc <= cfg_ppn_base + (hpt[PPN_W-1:0] & cfg_ppn_mask);
++        if (!(res_pend || resolve)) begin
++          pend     <= npend;
++          pend_pte <= cfg_pte_en && eff_pte && !leaf_issued;
++        end
++      end
++
++      if (pt_base_valid) begin ptb_v <= 1'b1; ptb_q <= pt_base; end
++      if (leaf_issued) pend_pte <= 1'b0;
++
++      if (issue_pte) begin
++        pend_pte <= 1'b0; issued_pte <= 1'b1; st_pte_issued <= st_pte_issued + 1;
++      end
++      if (issue_data) begin
++        pend[sel[$clog2(NT)-1:0]]   <= 1'b0;
++        issued[sel[$clog2(NT)-1:0]] <= 1'b1;
++        st_data_issued <= st_data_issued + 1;
++      end
++
++      if (resolve && active) begin
++        res_pend <= 1'b1; true_q <= true_ppn;
++        pend <= '0; pend_pte <= 1'b0;
++      end
++
++      if (do_resolve) begin
++        res_pend <= 1'b0; active <= 1'b0;
++        inv      <= issued & ~tmatch;
++        inv_pte  <= issued_pte & ~pt_match;
++        issued   <= '0; issued_pte <= 1'b0;
++        st_walks <= st_walks + 1;
++        if (|(issued & tmatch))      st_data_covered <= st_data_covered + 1;
++        if (issued_pte && pt_match) st_pte_correct  <= st_pte_correct + 1;
++
++        // degree filter: per-tier share of resolved walks, 256-walk epochs
++        epoch <= epoch + 1'b1;
++        if (epoch == 8'hff) begin
++          for (int i = 0; i < NT; i++) begin
++            en_tier[i]  <= (cnt_tier[i] + 9'(fmatch[i])) >= cfg_thresh;
++            cnt_tier[i] <= '0;
++          end
++          en_pte  <= (cnt_pte + 9'(pt_match)) >= cfg_thresh;
++          cnt_pte <= '0;
++        end else begin
++          for (int i = 0; i < NT; i++) cnt_tier[i] <= cnt_tier[i] + 9'(fmatch[i]);
++          cnt_pte <= cnt_pte + 9'(pt_match);
++        end
++      end
++
++      if (inval_pte) begin inv_pte <= 1'b0; st_inval <= st_inval + 1; end
++      if (inval_data) begin
++        inv[isel[$clog2(NT)-1:0]] <= 1'b0; st_inval <= st_inval + 1;
++      end
++    end
++  end
++
++  // walk-time monitor, independent of whether speculation is enabled
++  logic        mon_active;
++  logic [63:0] mon_walks, mon_walk_cycles;
++  always_ff @(posedge clk) begin
++    if (rst) begin mon_active <= 1'b0; mon_walks <= '0; mon_walk_cycles <= '0; end
++    else begin
++      if (mon_start) begin mon_active <= 1'b1; mon_walks <= mon_walks + 1; end
++      else if (resolve) mon_active <= 1'b0;
++      if (mon_active) mon_walk_cycles <= mon_walk_cycles + 1;
++    end
++  end
++
++`ifndef SYNTHESIS
++  final $display("REVELATOR_STATS walks=%0d data_issued=%0d data_covered=%0d pte_issued=%0d inval=%0d tier_en=%b mon_walks=%0d mon_walk_cycles=%0d",
++                 st_walks, st_data_issued, st_data_covered, st_pte_issued, st_inval, eff_tier, mon_walks, mon_walk_cycles);
++`endif
++
++  assign dbg_tier_en = eff_tier;
++  assign dbg_pte_en  = eff_pte;
++  assign dbg_hv      = hv & active;
++  assign dbg_vpn     = vpn_q;
++  assign dbg_ptc     = ptc;
++  for (genvar i = 0; i < NT; i++) begin : g_dbg
++    assign dbg_cand[i*PPN_W +: PPN_W] = cand[i];
++  end
++endmodule
+diff --git a/src/main/scala/v3/common/config-mixins.scala b/src/main/scala/v3/common/config-mixins.scala
+index ca0e2796..edc1787c 100644
+--- a/src/main/scala/v3/common/config-mixins.scala
++++ b/src/main/scala/v3/common/config-mixins.scala
+@@ -171,6 +171,30 @@ class WithNMediumBooms(n: Int = 1) extends Config(
+   })
+ )
+ // DOC include start: LargeBoomConfig
++/**
++ * Enable the Revelator speculation engine (hash-based speculative address translation).
++ */
++class WithRevelator extends Config((site, here, up) => {
++  case TilesLocated(InSubsystem) => up(TilesLocated(InSubsystem), site) map {
++    case tp: BoomTileAttachParams => tp.copy(tileParams = tp.tileParams.copy(
++      core = tp.tileParams.core.copy(enableRevelator = true)))
++    case other => other
++  }
++})
++
++/**
++ * Revelator on a core with more memory-level parallelism: nMSHRs miss slots,
++ * next-line prefetcher off so that baseline and Revelator differ only in the engine.
++ */
++class WithRevelatorMLP(nMSHRs: Int = 16, nWalkers: Int = 0) extends Config((site, here, up) => {
++  case TilesLocated(InSubsystem) => up(TilesLocated(InSubsystem), site) map {
++    case tp: BoomTileAttachParams => tp.copy(tileParams = tp.tileParams.copy(
++      core = tp.tileParams.core.copy(enableRevelator = true, enablePrefetching = false, nDataWalkers = nWalkers),
++      dcache = tp.tileParams.dcache.map(_.copy(nMSHRs = nMSHRs))))
++    case other => other
++  }
++})
++
+ /**
+  * 3-wide BOOM. Try to match the Cortex-A15.
+  */
+diff --git a/src/main/scala/v3/common/parameters.scala b/src/main/scala/v3/common/parameters.scala
+index 2f5e1268..d11312fb 100644
+--- a/src/main/scala/v3/common/parameters.scala
++++ b/src/main/scala/v3/common/parameters.scala
+@@ -40,6 +40,8 @@ case class BoomCoreParams(
+   numFetchBufferEntries: Int = 16,
+   enableAgePriorityIssue: Boolean = true,
+   enablePrefetching: Boolean = false,
++  enableRevelator: Boolean = false,
++  nDataWalkers: Int = 0, // >0: DTLB walks are served by a pool of this many independent walkers
+   enableFastLoadUse: Boolean = true,
+   enableCommitMapTable: Boolean = false,
+   enableFastPNR: Boolean = false,
+@@ -237,6 +239,8 @@ trait HasBoomCoreParameters extends freechips.rocketchip.tile.HasCoreParameters
+ 
+   val enableFastLoadUse = boomParams.enableFastLoadUse
+   val enablePrefetching = boomParams.enablePrefetching
++  val enableRevelator = boomParams.enableRevelator
++  val nDataWalkers = boomParams.nDataWalkers
+   val nLBEntries = dcacheParams.nMSHRs
+ 
+   //************************************
+diff --git a/src/main/scala/v3/common/tile.scala b/src/main/scala/v3/common/tile.scala
+index 111132ce..174b53ba 100644
+--- a/src/main/scala/v3/common/tile.scala
++++ b/src/main/scala/v3/common/tile.scala
+@@ -141,6 +141,12 @@ class BoomTile private(
+ 
+   require(tileParams.dcache.get.rowBits == tileParams.icache.get.rowBits)
+ 
++  // Extra page-table walkers for the DTLB: each reads PTEs from the L2 over its own port
++  val walkerAdapters = Seq.tabulate(boomParams.core.nDataWalkers) { i => LazyModule(new boom.v3.lsu.WalkerTLAdapter(i)) }
++  walkerAdapters.foreach { a => tlMasterXbar.node := a.node }
++  val revL2Fetcher = if (boomParams.core.enableRevelator) Some(LazyModule(new boom.v3.lsu.RevL2Fetcher(8))) else None
++  revL2Fetcher.foreach { f => tlMasterXbar.node := f.node }
++
+   // ROCC
+   val roccs = p(BuildRoCC).map(_(p))
+   roccs.map(_.atlNode).foreach { atl => tlMasterXbar.node :=* atl }
+@@ -239,6 +245,32 @@ class BoomTileModuleImp(outer: BoomTile) extends BaseTileModuleImp(outer){
+   ptw.io.requestor <> ptwPorts.toSeq
+   ptw.io.mem +=: hellaCachePorts
+ 
++  outer.revL2Fetcher match {
++    case Some(f) => f.module.io.req <> lsu.io.rev_l2
++    case None    => lsu.io.rev_l2.ready := false.B
++  }
++
++  // Walker pool: DTLB walks bypass the shared walker above (which keeps serving the ITLB)
++  if (outer.walkerAdapters.nonEmpty) {
++    val pool = Module(new boom.v3.lsu.WalkPool(outer.walkerAdapters.size)(outer.p))
++    pool.io.miss := lsu.io.walk_miss
++    pool.io.tlb_req <> lsu.io.ptw.req
++    lsu.io.ptw.resp := pool.io.tlb_resp
++    ptw.io.requestor(0).req.valid := false.B
++    outer.walkerAdapters.zipWithIndex.foreach { case (a, i) =>
++      val w = Module(new PTW(1)(outer.dcache.node.edges.out(0), outer.p))
++      w.io.dpath <> DontCare
++      w.io.dpath.ptbr   := core.io.ptw.ptbr
++      w.io.dpath.status := core.io.ptw.status
++      w.io.dpath.pmp    := core.io.ptw.pmp
++      w.io.dpath.sfence := core.io.ptw.sfence
++      w.io.requestor(0) <> DontCare
++      w.io.requestor(0).req <> pool.io.w_req(i)
++      pool.io.w_resp(i) := w.io.requestor(0).resp
++      a.module.io.mem <> w.io.mem
++    }
++  }
++
+    // LSU IO
+   val hellaCacheArb = Module(new HellaCacheArbiter(hellaCachePorts.length)(outer.p))
+   hellaCacheArb.io.requestor <> hellaCachePorts.toSeq
+diff --git a/src/main/scala/v3/lsu/dcache.scala b/src/main/scala/v3/lsu/dcache.scala
+index 2fc7bd7a..670efbbf 100644
+--- a/src/main/scala/v3/lsu/dcache.scala
++++ b/src/main/scala/v3/lsu/dcache.scala
+@@ -564,6 +564,7 @@ class BoomNonBlockingDCacheModule(outer: BoomNonBlockingDCache) extends LazyModu
+ 
+   // -------
+   // Prefetcher
++  mshrs.io.rev_pf <> io.lsu.rev_pf
+   val prefetch_fire = mshrs.io.prefetch.fire
+   val prefetch_req  = Wire(Vec(memWidth, new BoomDCacheReq))
+   prefetch_req    := DontCare
+diff --git a/src/main/scala/v3/lsu/lsu.scala b/src/main/scala/v3/lsu/lsu.scala
+index 6eaaa8af..7409e945 100644
+--- a/src/main/scala/v3/lsu/lsu.scala
++++ b/src/main/scala/v3/lsu/lsu.scala
+@@ -95,6 +95,9 @@ class LSUDMemIO(implicit p: Parameters, edge: TLEdgeOut) extends BoomBundle()(p)
+ 
+   val release = Flipped(new DecoupledIO(new TLBundleC(edge.bundle)))
+ 
++  // Revelator: speculative physical-address fetches
++  val rev_pf = Decoupled(UInt(paddrBits.W))
++
+   // Clears prefetching MSHRs
+   val force_order  = Output(Bool())
+   val ordered     = Input(Bool())
+@@ -162,6 +165,9 @@ class LSUIO(implicit p: Parameters, edge: TLEdgeOut) extends BoomBundle()(p)
+   val dmem  = new LSUDMemIO
+ 
+   val hellacache = Flipped(new freechips.rocketchip.rocket.HellaCacheIO)
++
++  val walk_miss = Output(Valid(UInt(vpnBits.W))) // a DTLB lookup missed this cycle (for the walker pool)
++  val rev_l2    = Decoupled(UInt(paddrBits.W))   // Revelator speculative fetches routed to the L2 (bypassing the L1 miss slots)
+ }
+ 
+ class LDQEntry(implicit p: Parameters) extends BoomBundle()(p)
+@@ -248,6 +254,24 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
+     instruction = false, lgMaxSize = log2Ceil(coreDataBytes), rocket.TLBConfig(dcacheParams.nTLBSets, dcacheParams.nTLBWays)))
+ 
+   io.ptw <> dtlb.io.ptw
++
++  io.walk_miss.valid := dtlb.io.rev.miss_valid
++  io.walk_miss.bits  := dtlb.io.rev.miss_vpn
++  if (enableRevelator) {
++    val revelator = Module(new RevelatorUnit)
++    revelator.io.tlb := dtlb.io.rev
++    val revL2 = freechips.rocketchip.util.PlusArg("revelator_l2", 0, "send speculative fetches to the L2 instead of the L1 miss slots", 1)(0)
++    io.dmem.rev_pf.valid := revelator.io.pf.valid && !revL2
++    io.dmem.rev_pf.bits  := revelator.io.pf.bits
++    io.rev_l2.valid      := revelator.io.pf.valid && revL2
++    io.rev_l2.bits       := revelator.io.pf.bits
++    revelator.io.pf.ready := Mux(revL2, io.rev_l2.ready, io.dmem.rev_pf.ready)
++  } else {
++    io.dmem.rev_pf.valid := false.B
++    io.rev_l2.valid := false.B
++    io.rev_l2.bits  := DontCare
++    io.dmem.rev_pf.bits  := DontCare
++  }
+   io.core.perf.tlbMiss := io.ptw.req.fire
+   io.core.perf.acquire := io.dmem.perf.acquire
+   io.core.perf.release := io.dmem.perf.release
+diff --git a/src/main/scala/v3/lsu/mshrs.scala b/src/main/scala/v3/lsu/mshrs.scala
+index b3d170cb..396b8b8b 100644
+--- a/src/main/scala/v3/lsu/mshrs.scala
++++ b/src/main/scala/v3/lsu/mshrs.scala
+@@ -283,7 +283,7 @@ class BoomMSHR(implicit edge: TLEdgeOut, p: Parameters) extends BoomModule()(p)
+     {
+       when (!rpq.io.enq.fire) {
+         state := s_mem_finish_1
+-        finish_to_prefetch := enablePrefetching.B
++        finish_to_prefetch := (enablePrefetching || enableRevelator).B
+       }
+     } .elsewhen (rpq.io.empty || (rpq.io.deq.valid && !drain_load)) {
+       // io.commit_val is for the prefetcher. it tells the prefetcher that this line was correctly acquired
+@@ -387,7 +387,11 @@ class BoomMSHR(implicit edge: TLEdgeOut, p: Parameters) extends BoomModule()(p)
+       val (is_hit, _, coh_on_hit) = new_coh.onAccess(io.req.uop.mem_cmd)
+       when (is_hit) { // Proceed with refill
+         new_coh := coh_on_hit
+-        state := s_meta_read
++        // Revelator: the line is already in the line buffer, so serve the waiting load from it
++        // right away (as a normal refill does) instead of first evicting the victim and
++        // committing the line, which costs a release round trip to the L2.
++        commit_line := false.B
++        state := (if (enableRevelator) s_drain_rpq_loads else s_meta_read)
+       } .otherwise { // Reacquire this line
+         new_coh := ClientMetadata.onReset
+         state := s_refill_req
+@@ -535,6 +539,7 @@ class BoomMSHRFile(implicit edge: TLEdgeOut, p: Parameters) extends BoomModule()
+     val meta_resp  = Input(Valid(new L1Metadata))
+     val replay     = Decoupled(new BoomDCacheReqInternal)
+     val prefetch   = Decoupled(new BoomDCacheReq)
++    val rev_pf     = Flipped(Decoupled(UInt(paddrBits.W))) // Revelator speculative fetches
+     val wb_req     = Decoupled(new WritebackReq(edge.bundle))
+ 
+     val prober_state = Input(Valid(UInt(coreMaxAddrBits.W)))
+@@ -557,7 +562,22 @@ class BoomMSHRFile(implicit edge: TLEdgeOut, p: Parameters) extends BoomModule()
+   val prefetcher: DataPrefetcher = if (enablePrefetching) Module(new NLPrefetcher)
+                                                      else Module(new NullPrefetcher)
+ 
+-  io.prefetch <> prefetcher.io.prefetch
++  // @kanellok: first attempt was simply "reuse the prefetch path". It works, but every guess
++  // sits in a miss slot (and blocks its L1 set) until the line arrives -- with 4 slots that
++  // made things slower, not faster. See RevL2Fetcher in walkpool.scala for the way out.
++  // The regular prefetcher has priority; Revelator candidates use the same path as M_PFR prefetches.
++  val rev_avail = Wire(Bool())
++  val rev_sel   = !prefetcher.io.prefetch.valid
++  io.prefetch.valid := prefetcher.io.prefetch.valid || (io.rev_pf.valid && rev_avail)
++  io.prefetch.bits  := prefetcher.io.prefetch.bits
++  when (rev_sel) {
++    io.prefetch.bits.addr        := io.rev_pf.bits
++    io.prefetch.bits.uop         := NullMicroOp
++    io.prefetch.bits.uop.mem_cmd := M_PFR
++    io.prefetch.bits.is_hella    := false.B
++  }
++  prefetcher.io.prefetch.ready := io.prefetch.ready
++  io.rev_pf.ready := io.prefetch.ready && rev_sel && rev_avail
+ 
+ 
+   val cacheable = edge.manager.supportsAcquireBFast(req.bits.addr, lgCacheBlockBytes.U)
+@@ -771,6 +791,9 @@ class BoomMSHRFile(implicit edge: TLEdgeOut, p: Parameters) extends BoomModule()
+   }
+ 
+   prefetcher.io.mshr_avail    := RegNext(pri_rdy)
++  val rev_reserve = freechips.rocketchip.util.PlusArg("revelator_reserve", 0,
++    "Revelator: number of MSHRs kept free for demand misses", 5)
++  rev_avail                   := RegNext(PopCount(mshrs.map(_.io.req_pri_rdy)) > rev_reserve)
+   prefetcher.io.req_val       := RegNext(commit_vals.reduce(_||_))
+   prefetcher.io.req_addr      := RegNext(Mux1H(commit_vals, commit_addrs))
+   prefetcher.io.req_coh       := RegNext(Mux1H(commit_vals, commit_cohs))
+diff --git a/src/main/scala/v3/lsu/revelator.scala b/src/main/scala/v3/lsu/revelator.scala
+new file mode 100644
+index 00000000..0eadc494
+--- /dev/null
++++ b/src/main/scala/v3/lsu/revelator.scala
+@@ -0,0 +1,154 @@
++//******************************************************************************
++// Revelator: hash-based speculative address translation (arXiv:2508.02007)
++// Proof-of-concept integration into the BOOM LSU.
++//
++// On a DTLB miss, the engine recomputes the OS allocator's hashes for the missing
++// VPN and issues the candidate physical lines through the D-cache prefetch path
++// while the page-table walk is in flight.
++//******************************************************************************
++package boom.v3.lsu
++
++import chisel3._
++import chisel3.util._
++
++import org.chipsalliance.cde.config.Parameters
++import freechips.rocketchip.util.PlusArg
++
++import boom.v3.common._
++
++class RevelatorTLBIO(implicit p: Parameters) extends BoomBundle()(p) {
++  val start   = Bool()               // walk accepted by the PTW
++  val vpn     = UInt(vpnBits.W)
++  val off     = UInt(pgIdxBits.W)
++  val resolve = Bool()               // walk finished
++  val ppn     = UInt(ppnBits.W)
++  val miss_valid = Bool()            // any DTLB lookup missed this cycle
++  val miss_vpn   = UInt(vpnBits.W)
++  val miss_off   = UInt(pgIdxBits.W)
++}
++
++class spec_engine(ppnW: Int, paW: Int, nt: Int)
++    extends BlackBox(Map("PPN_W" -> ppnW, "PA_W" -> paW, "NT" -> nt)) with HasBlackBoxResource {
++  val io = IO(new Bundle {
++    val clk           = Input(Clock())
++    val rst           = Input(Bool())
++    val cfg_data_en   = Input(Bool())
++    val cfg_pte_en    = Input(Bool())
++    val cfg_filter_en = Input(Bool())
++    val cfg_pte_nofilter = Input(Bool())
++    val cfg_ntiers    = Input(UInt(2.W))
++    val cfg_pid       = Input(UInt(16.W))
++    val cfg_ppn_mask  = Input(UInt(ppnW.W))
++    val cfg_ppn_base  = Input(UInt(ppnW.W))
++    val cfg_thresh    = Input(UInt(9.W))
++    val mon_start     = Input(Bool())
++    val start         = Input(Bool())
++    val vpn           = Input(UInt(36.W))
++    val off           = Input(UInt(12.W))
++    val leaf_issued   = Input(Bool())
++    val pt_base_valid = Input(Bool())
++    val pt_base       = Input(UInt(ppnW.W))
++    val resolve       = Input(Bool())
++    val true_ppn      = Input(UInt(ppnW.W))
++    val port_free     = Input(Bool())
++    val req_valid     = Output(Bool())
++    val req_inval     = Output(Bool())
++    val req_addr      = Output(UInt(paW.W))
++    val busy          = Output(Bool())
++    val dbg_tier_en   = Output(UInt(nt.W))
++    val dbg_pte_en    = Output(Bool())
++  })
++  addResource("/vsrc/revelator/spec_engine.sv")
++  addResource("/vsrc/revelator/city_hash16.sv")
++}
++
++class spec_early(ppnW: Int, paW: Int, nt: Int)
++    extends BlackBox(Map("PPN_W" -> ppnW, "PA_W" -> paW, "NT" -> nt)) with HasBlackBoxResource {
++  val io = IO(new Bundle {
++    val clk          = Input(Clock())
++    val rst          = Input(Bool())
++    val cfg_data_en  = Input(Bool())
++    val cfg_pte_en   = Input(Bool())
++    val cfg_ntiers   = Input(UInt(2.W))
++    val tier_en      = Input(UInt(nt.W))
++    val pte_en       = Input(Bool())
++    val cfg_pid      = Input(UInt(16.W))
++    val cfg_ppn_mask = Input(UInt(ppnW.W))
++    val cfg_ppn_base = Input(UInt(ppnW.W))
++    val miss_valid   = Input(Bool())
++    val miss_vpn     = Input(UInt(36.W))
++    val miss_off     = Input(UInt(12.W))
++    val port_free    = Input(Bool())
++    val req_valid    = Output(Bool())
++    val req_addr     = Output(UInt(paW.W))
++  })
++  addResource("/vsrc/revelator/spec_early.sv")
++}
++
++class RevelatorUnit(implicit p: Parameters) extends BoomModule()(p) {
++  val io = IO(new Bundle {
++    val tlb = Input(new RevelatorTLBIO)
++    val pf  = Decoupled(UInt(paddrBits.W))
++  })
++  // Hash-allocated frame pool; must match the OS side (mkimg.py in the benchmark directory).
++  val poolBasePPN = PlusArg("revelator_pool_base", 0xC0000, "first PPN of the hash-allocated pool", 28)
++  val poolMask    = PlusArg("revelator_pool_mask", 0x3ffff, "pool size in frames minus one (power of two)", 28)
++
++  // @kanellok: everything is a +plusarg on purpose. A simulator build takes ~20 minutes, so
++  // "rebuild to try an idea" kills the fun; with knobs, baseline and every variant come from
++  // one binary and are guaranteed to be the same hardware otherwise.
++  // Run-time knobs so one simulator build covers baseline and all Revelator variants.
++  val en     = PlusArg("revelator_en", 0, "bit0: speculate on data, bit1: speculate on leaf PTE", 2)
++  val tiers  = PlusArg("revelator_tiers", 3, "hash tiers to speculate on (1-3)", 2)
++  val filter = PlusArg("revelator_filter", 1, "enable the speculation-degree filter", 1)
++
++  val eng = Module(new spec_engine(28, 40, 3))
++  eng.io.clk           := clock
++  eng.io.rst           := reset.asBool
++  eng.io.cfg_data_en   := en(0)
++  eng.io.cfg_pte_en    := en(1)
++  eng.io.cfg_filter_en := filter(0)
++  eng.io.cfg_pte_nofilter := true.B
++  eng.io.cfg_ntiers    := tiers
++  eng.io.cfg_pid       := 42.U
++  eng.io.cfg_ppn_mask  := poolMask
++  eng.io.cfg_ppn_base  := poolBasePPN
++  // speculation-degree filter: a tier stays enabled only if it was the correct one for at least
++  // this many of the last 256 resolved walks (64 = 25%)
++  eng.io.cfg_thresh    := PlusArg("revelator_thresh", 64, "filter threshold: tier hits per 256 walks", 9)
++  eng.io.mon_start     := io.tlb.start
++  eng.io.start         := io.tlb.start && en.orR
++  eng.io.vpn           := io.tlb.vpn
++  eng.io.off           := io.tlb.off
++  eng.io.leaf_issued   := false.B   // walker internals are not visible from the DTLB
++  eng.io.pt_base_valid := false.B
++  eng.io.pt_base       := 0.U
++  eng.io.resolve       := io.tlb.resolve
++  eng.io.true_ppn      := io.tlb.ppn
++  eng.io.port_free     := io.pf.ready
++
++  // Invalidation requests are dropped: wrong candidates stay in an MSHR line buffer
++  // (never written into the L1 arrays) until that MSHR is reused.
++  // Early path: speculate at TLB-miss detection, before (and regardless of whether) the
++  // single page-table walker gets to this VPN. The walk-start engine keeps priority.
++  val earlyEn = PlusArg("revelator_early", 0, "speculate at TLB-miss detection instead of only at walk start", 1)
++  val early = Module(new spec_early(28, 40, 3))
++  early.io.clk          := clock
++  early.io.rst          := reset.asBool
++  early.io.cfg_data_en  := en(0) && earlyEn(0)
++  early.io.cfg_pte_en   := en(1) && earlyEn(0)
++  early.io.cfg_ntiers   := tiers
++  early.io.tier_en      := eng.io.dbg_tier_en
++  early.io.pte_en       := eng.io.dbg_pte_en
++  early.io.cfg_pid      := 42.U
++  early.io.cfg_ppn_mask := poolMask
++  early.io.cfg_ppn_base := poolBasePPN
++  early.io.miss_valid   := io.tlb.miss_valid
++  early.io.miss_vpn     := io.tlb.miss_vpn
++  early.io.miss_off     := io.tlb.miss_off
++  early.io.port_free    := io.pf.ready && !eng.io.req_valid
++
++  val eng_pf = eng.io.req_valid && !eng.io.req_inval
++  io.pf.valid := eng_pf || early.io.req_valid
++  io.pf.bits  := Mux(eng_pf, eng.io.req_addr, early.io.req_addr)(paddrBits-1, 0)
++}
+diff --git a/src/main/scala/v3/lsu/tlb.scala b/src/main/scala/v3/lsu/tlb.scala
+index 8098e3b0..337d6ea5 100644
+--- a/src/main/scala/v3/lsu/tlb.scala
++++ b/src/main/scala/v3/lsu/tlb.scala
+@@ -22,6 +22,7 @@ class NBDTLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge
+     val resp = Output(Vec(memWidth, new TLBResp))
+     val sfence = Input(Valid(new SFenceReq))
+     val ptw = new TLBPTWIO
++    val rev = Output(new RevelatorTLBIO)
+     val kill = Input(Bool())
+   })
+   io.ptw := DontCare
+@@ -130,6 +131,7 @@ class NBDTLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge
+   val s_ready :: s_request :: s_wait :: s_wait_invalidate :: Nil = Enum(4)
+   val state = RegInit(s_ready)
+   val r_refill_tag = Reg(UInt(vpnBits.W))
++  val r_refill_off = Reg(UInt(pgIdxBits.W)) // Revelator: page offset of the access that missed
+   val r_superpage_repl_addr = Reg(UInt(log2Ceil(superpage_entries.size).W))
+   val r_sectored_repl_addr = Reg(UInt(log2Ceil(sectored_entries.size).W))
+   val r_sectored_hit_addr = Reg(UInt(log2Ceil(sectored_entries.size).W))
+@@ -314,12 +316,24 @@ class NBDTLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge
+   io.ptw.req.bits.valid := !io.kill
+   io.ptw.req.bits.bits.addr := r_refill_tag
+ 
++  // Revelator hooks: walk start (request accepted by the PTW) and walk resolution
++  io.rev.start   := state === s_request && io.ptw.req.ready && !io.kill
++  io.rev.vpn     := r_refill_tag
++  io.rev.off     := r_refill_off
++  io.rev.resolve := io.ptw.resp.valid
++  io.rev.ppn     := refill_ppn
++  val rev_miss = widthMap(w => io.req(w).valid && tlb_miss(w))
++  io.rev.miss_valid := rev_miss.reduce(_||_)
++  io.rev.miss_vpn   := PriorityMux(rev_miss, vpn)
++  io.rev.miss_off   := PriorityMux(rev_miss, widthMap(w => io.req(w).bits.vaddr(pgIdxBits-1, 0)))
++
+   if (usingVM) {
+     val sfence = io.sfence.valid
+     for (w <- 0 until memWidth) {
+       when (io.req(w).fire && tlb_miss(w) && state === s_ready) {
+         state := s_request
+         r_refill_tag := vpn(w)
++        r_refill_off := io.req(w).bits.vaddr(pgIdxBits-1, 0)
+ 
+         r_superpage_repl_addr := replacementEntry(superpage_entries, superpage_plru.way)
+         r_sectored_repl_addr  := replacementEntry(sectored_entries, sectored_plru.way)
+diff --git a/src/main/scala/v3/lsu/walkpool.scala b/src/main/scala/v3/lsu/walkpool.scala
+new file mode 100644
+index 00000000..200592be
+--- /dev/null
++++ b/src/main/scala/v3/lsu/walkpool.scala
+@@ -0,0 +1,238 @@
++//******************************************************************************
++// Multiple page-table walkers for the BOOM data TLB (Revelator PoC infrastructure).
++//
++// Stock BOOM has one blocking walker shared by everything. Here the DTLB's walks are
++// served by a pool of N independent Rocket PTW instances:
++//   * a walk is started when a DTLB lookup *misses* (not when the TLB's one-at-a-time
++//     refill state machine gets round to it), so walks of independent accesses overlap;
++//   * each walker reads page-table entries straight from the L2 over its own TileLink
++//     port (WalkerTLAdapter), so walkers do not serialise on the LSU's single
++//     "hellacache" request slot;
++//   * finished walks wait in a small table until the TLB asks for them.
++//******************************************************************************
++package boom.v3.lsu
++
++import chisel3._
++import chisel3.util._
++
++import org.chipsalliance.cde.config.Parameters
++import freechips.rocketchip.diplomacy._
++import freechips.rocketchip.tilelink._
++import freechips.rocketchip.rocket.{HellaCacheIO, HellaCacheExceptions, PTWReq, PTWResp}
++import freechips.rocketchip.util.PlusArg
++
++import boom.v3.common._
++
++// @kanellok: the cheapest way I found to get N walkers: keep Rocket's PTW exactly as it is,
++// instantiate it N times, and give each one this tiny adapter so it reads PTEs with a plain
++// TileLink Get instead of going through the LSU. Price: those reads skip the L1, so a PTE
++// that would have been an L1 hit now costs an L2 round trip (~22 cycles). Good enough for
++// the experiment; a real design would want a shared page-walk cache in front of this.
++/** HellaCacheIO (as driven by the Rocket PTW) -> uncached TileLink Get of one PTE. */
++class WalkerTLAdapter(id: Int)(implicit p: Parameters) extends LazyModule {
++  val node = TLClientNode(Seq(TLMasterPortParameters.v1(Seq(TLMasterParameters.v1(
++    name = s"walker-$id", sourceId = IdRange(0, 1))))))
++
++  lazy val module = new Impl
++  class Impl extends LazyModuleImp(this) {
++    val io = IO(new Bundle { val mem = Flipped(new HellaCacheIO) })
++    val (tl, edge) = node.out(0)
++
++    val s_idle :: s_s1 :: s_send :: s_wait :: Nil = Enum(4)
++    val state = RegInit(s_idle)
++    val addr  = Reg(UInt(edge.bundle.addressBits.W))
++
++    io.mem <> DontCare
++    io.mem.req.ready := state === s_idle
++    io.mem.s2_nack   := false.B
++    io.mem.s2_xcpt   := 0.U.asTypeOf(new HellaCacheExceptions)
++    io.mem.uncached_resp.foreach { r => r.valid := false.B }
++
++    when (io.mem.req.fire)  { addr := io.mem.req.bits.addr; state := s_s1 }
++    when (state === s_s1)   { state := Mux(io.mem.s1_kill, s_idle, s_send) }
++
++    tl.a.valid := state === s_send
++    tl.a.bits  := edge.Get(0.U, Cat(addr >> 3, 0.U(3.W)), 3.U)._2
++    when (tl.a.fire) { state := s_wait }
++
++    tl.d.ready := true.B
++    val lgBeat = log2Ceil(edge.manager.beatBytes)
++    val shamt  = if (lgBeat > 3) Cat(addr(lgBeat - 1, 3), 0.U(6.W)) else 0.U
++    io.mem.resp.valid     := tl.d.valid && state === s_wait
++    io.mem.resp.bits.data := (tl.d.bits.data >> shamt)(63, 0)
++    when (tl.d.valid && state === s_wait) { state := s_idle }
++
++    tl.b.ready := true.B
++    tl.c.valid := false.B
++    tl.e.valid := false.B
++  }
++}
++
++// @kanellok: this one took a while to figure out! BOOM's data cache allows only one
++// outstanding miss per L1 set, and the set index comes from page-offset bits. All hash
++// candidates of an access have the same page offset, hence the same set, so through the L1 they queue
++// behind each other *and* in front of the real access. Sending the guesses to the L2 instead
++// sidesteps that completely: the real access then pays an L2 hit instead of a DRAM trip.
++// Open question: a TileLink Hint/prefetch intent would be the "proper" message here, but the
++// L2 we use does not act on hints, so these are ordinary Gets whose data we throw away.
++/** Speculative fetches straight into the L2: uncached Gets whose data is dropped.
++  * They occupy no L1 miss slot and are not subject to the L1's one-miss-per-set rule
++  * (all hash candidates of one access share the page offset, hence the L1 set). */
++class RevL2Fetcher(nSrc: Int = 8)(implicit p: Parameters) extends LazyModule {
++  val node = TLClientNode(Seq(TLMasterPortParameters.v1(Seq(TLMasterParameters.v1(
++    name = "revelator-l2-fetch", sourceId = IdRange(0, nSrc))))))
++
++  lazy val module = new Impl
++  class Impl extends LazyModuleImp(this) {
++    val io = IO(new Bundle { val req = Flipped(Decoupled(UInt(40.W))) })
++    val (tl, edge) = node.out(0)
++    val busy = RegInit(0.U(nSrc.W))
++    val free = PriorityEncoder(~busy)
++    val can  = !busy.andR
++    tl.a.valid   := io.req.valid && can
++    tl.a.bits    := edge.Get(free, Cat(io.req.bits(edge.bundle.addressBits - 1, 3), 0.U(3.W)), 3.U)._2
++    io.req.ready := tl.a.ready && can
++    tl.d.ready   := true.B
++    busy := (busy | Mux(tl.a.fire, UIntToOH(free, nSrc), 0.U)) & ~Mux(tl.d.fire, UIntToOH(tl.d.bits.source, nSrc), 0.U)
++    tl.b.ready := true.B
++    tl.c.valid := false.B
++    tl.e.valid := false.B
++  }
++}
++
++class rev_walk_stats extends BlackBox with HasBlackBoxInline {
++  val io = IO(new Bundle {
++    val clk          = Input(Clock())
++    val walks        = Input(UInt(64.W))
++    val walker_cyc   = Input(UInt(64.W))
++    val tlb_reqs     = Input(UInt(64.W))
++    val tlb_wait     = Input(UInt(64.W))
++    val miss_drops   = Input(UInt(64.W))
++    val evictions    = Input(UInt(64.W))
++  })
++  setInline("rev_walk_stats.sv",
++    """module rev_walk_stats(input clk, input [63:0] walks, input [63:0] walker_cyc, input [63:0] tlb_reqs,
++      |                      input [63:0] tlb_wait, input [63:0] miss_drops, input [63:0] evictions);
++      |`ifndef SYNTHESIS
++      |  final $display("REVELATOR_WALKERS pool_walks=%0d pool_walker_cycles=%0d tlb_reqs=%0d tlb_wait=%0d miss_drops=%0d evictions=%0d",
++      |                 walks, walker_cyc, tlb_reqs, tlb_wait, miss_drops, evictions);
++      |`endif
++      |endmodule
++      |""".stripMargin)
++}
++
++class WalkPool(nWalkers: Int, nEntries: Int = 16)(implicit p: Parameters) extends BoomModule()(p) {
++  val io = IO(new Bundle {
++    val tlb_req  = Flipped(Decoupled(Valid(new PTWReq)))     // from the DTLB refill state machine
++    val tlb_resp = Valid(new PTWResp)
++    val miss     = Input(Valid(UInt(vpnBits.W)))             // a DTLB lookup missed this cycle
++    val w_req    = Vec(nWalkers, Decoupled(Valid(new PTWReq)))
++    val w_resp   = Vec(nWalkers, Flipped(Valid(new PTWResp)))
++  })
++  val wBits = log2Ceil(nWalkers max 2)
++  val eBits = log2Ceil(nEntries)
++  val e_pending :: e_walking :: e_done :: Nil = Enum(3)
++
++  val e_valid = RegInit(VecInit(Seq.fill(nEntries)(false.B)))
++  val e_state = Reg(Vec(nEntries, UInt(2.W)))
++  val e_vpn   = Reg(Vec(nEntries, UInt(vpnBits.W)))
++  val e_w     = Reg(Vec(nEntries, UInt(wBits.W)))
++  val e_resp  = Reg(Vec(nEntries, new PTWResp))
++
++  // Number of walkers actually used (run-time knob so one build covers 1..nWalkers).
++  val nActive = PlusArg("walkers", nWalkers, "number of page-table walkers in use", 8)
++
++  // @kanellok: the TLB still refills one entry at a time -- I did not touch that. The trick
++  // is that by the time it asks, the walk has usually finished already and is waiting in the
++  // table, so the refill takes a couple of cycles instead of a whole walk.
++  // ---------------------------------------------------------------- TLB side
++  val t_busy = RegInit(false.B)
++  val t_vpn  = Reg(UInt(vpnBits.W))
++  io.tlb_req.ready := !t_busy
++  when (io.tlb_req.fire && io.tlb_req.bits.valid) {
++    t_busy := true.B
++    t_vpn  := io.tlb_req.bits.bits.addr
++  }
++  val t_match = VecInit((0 until nEntries).map(i => e_valid(i) && e_vpn(i) === t_vpn))
++  val t_hit   = t_busy && t_match.asUInt.orR
++  val t_done  = t_busy && (0 until nEntries).map(i => t_match(i) && e_state(i) === e_done).reduce(_||_)
++  io.tlb_resp.valid := t_done
++  io.tlb_resp.bits  := Mux1H(t_match, e_resp)
++
++  // ---------------------------------------------------------------- walker responses
++  val w_idle = RegInit(VecInit(Seq.fill(nWalkers)(true.B)))
++  for (w <- 0 until nWalkers) {
++    when (io.w_resp(w).valid) {
++      w_idle(w) := true.B
++      for (i <- 0 until nEntries) {
++        when (e_valid(i) && e_state(i) === e_walking && e_w(i) === w.U) {
++          e_state(i) := e_done
++          e_resp(i)  := io.w_resp(w).bits
++        }
++      }
++    }
++  }
++
++  // ---------------------------------------------------------------- dispatch
++  val pend    = VecInit((0 until nEntries).map(i => e_valid(i) && e_state(i) === e_pending))
++  val w_avail = VecInit((0 until nWalkers).map(w => w_idle(w) && w.U < nActive))
++  val pe = PriorityEncoder(pend)
++  val pw = PriorityEncoder(w_avail)
++  val dispatch = pend.asUInt.orR && w_avail.asUInt.orR
++  for (w <- 0 until nWalkers) {
++    io.w_req(w).valid := dispatch && pw === w.U
++    io.w_req(w).bits.valid := true.B
++    io.w_req(w).bits.bits.addr     := e_vpn(pe)
++    io.w_req(w).bits.bits.need_gpa := false.B
++    io.w_req(w).bits.bits.vstage1  := false.B
++    io.w_req(w).bits.bits.stage2   := false.B
++  }
++  val dispatched = dispatch && Mux1H(UIntToOH(pw, nWalkers), io.w_req.map(_.ready))
++  when (dispatched) {
++    e_state(pe) := e_walking
++    e_w(pe)     := pw
++    w_idle(pw)  := false.B
++  }
++
++  // ---------------------------------------------------------------- serve + free
++  when (t_done) {
++    t_busy := false.B
++    for (i <- 0 until nEntries) { when (t_match(i)) { e_valid(i) := false.B } }
++  }
++
++  // @kanellok: careful, known gap -- nothing here listens to sfence.vma. Walks in flight and
++  // finished entries survive a flush. The bare-metal kernels never flush after turning
++  // translation on, so it does not bite, but an OS would. To fix: clear the done entries and
++  // mark walking ones "discard on return".
++  // ---------------------------------------------------------------- allocation
++  val m_hit      = (0 until nEntries).map(i => e_valid(i) && e_vpn(i) === io.miss.bits).reduce(_||_)
++  val alloc_tlb  = t_busy && !t_hit
++  val alloc_miss = io.miss.valid && !m_hit && !(t_busy && t_vpn === io.miss.bits)
++  val free       = VecInit(e_valid.map(!_))
++  // victims: finished walks nobody collected (wrong-path misses), oldest-first-ish
++  val evictable  = VecInit((0 until nEntries).map(i => e_valid(i) && e_state(i) === e_done && !(t_busy && t_match(i))))
++  val rot        = RegInit(0.U(eBits.W))
++  val ev_rot     = (Cat(evictable.asUInt, evictable.asUInt) >> rot)(nEntries - 1, 0)
++  val ev_idx     = (PriorityEncoder(ev_rot) +& rot)(eBits - 1, 0)
++  val has_free   = free.asUInt.orR
++  val can_alloc  = has_free || evictable.asUInt.orR
++  val slot       = Mux(has_free, PriorityEncoder(free), ev_idx)
++  val do_alloc   = (alloc_tlb || alloc_miss) && can_alloc
++  when (do_alloc) {
++    e_valid(slot) := true.B
++    e_state(slot) := e_pending
++    e_vpn(slot)   := Mux(alloc_tlb, t_vpn, io.miss.bits)
++    when (!has_free) { rot := ev_idx + 1.U }
++  }
++
++  // ---------------------------------------------------------------- statistics
++  def counter(inc: UInt): UInt = { val c = RegInit(0.U(64.W)); c := c + inc; c }
++  val stats = Module(new rev_walk_stats)
++  stats.io.clk        := clock
++  stats.io.walks      := counter(dispatched)
++  stats.io.walker_cyc := counter(PopCount(w_idle.map(!_)))
++  stats.io.tlb_reqs   := counter(t_done)
++  stats.io.tlb_wait   := counter(t_busy)
++  stats.io.miss_drops := counter(alloc_miss && !(do_alloc && !alloc_tlb))
++  stats.io.evictions  := counter(do_alloc && !has_free)
++}

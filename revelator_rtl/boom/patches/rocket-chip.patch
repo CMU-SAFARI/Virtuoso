@@ -1,0 +1,21 @@
+diff --git a/src/main/scala/subsystem/Ports.scala b/src/main/scala/subsystem/Ports.scala
+index d3ed70c5e..283b87eed 100644
+--- a/src/main/scala/subsystem/Ports.scala
++++ b/src/main/scala/subsystem/Ports.scala
+@@ -44,6 +44,8 @@ case class SlavePortParams(beatBytes: Int, idBits: Int, sourceBits: Int)
+ // if incohBase is set, creates an incoherent alias for the region that hangs off the sbus
+ case class MemoryPortParams(master: MasterPortParams, nMemoryChannels: Int, incohBase: Option[BigInt] = None)
+ 
++/** Extra pipeline stages on the external memory port; each adds one cycle per direction. */
++case object MemPortExtraLatency extends Field[Int](0)
+ case object ExtMem extends Field[Option[MemoryPortParams]](None)
+ case object ExtBus extends Field[Option[MasterPortParams]](None)
+ case object ExtIn extends Field[Option[SlavePortParams]](None)
+@@ -110,6 +112,7 @@ trait CanHaveMasterAXI4MemPort { this: BaseSubsystem =>
+         := AXI4IdIndexer(idBits)
+         := TLToAXI4()
+         := TLWidthWidget(mbus.beatBytes)
++        := freechips.rocketchip.tilelink.TLBuffer.chainNode(p(MemPortExtraLatency)) // Revelator PoC: model DRAM latency
+         := mem_bypass_xbar
+         := _
+       )
