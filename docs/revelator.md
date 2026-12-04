@@ -178,3 +178,8 @@ A separate, later RTL proof-of-concept **is** included in
 a standalone MMU testbench, and an integration into the BOOM out-of-order core with
 bare-metal kernels. It is independent of the Chisel implementation above, has not
 been synthesised, and does not reproduce the paper's figures.
+
+A Linux prototype of the hash-based allocator is included in
+[`revelator_linux/`](../revelator_linux/README.md): a patch against Linux 6.10.8 and
+scripts that build the kernel variants, run them under QEMU/KVM and measure
+anonymous page-fault latency. It is independent of the simulation artifact.

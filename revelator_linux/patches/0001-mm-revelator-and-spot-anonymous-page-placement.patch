@@ -1,0 +1,2168 @@
+diff --git a/arch/alpha/include/asm/page.h b/arch/alpha/include/asm/page.h
+--- a/arch/alpha/include/asm/page.h
++++ b/arch/alpha/include/asm/page.h
+@@ -17,8 +17,8 @@
+ extern void clear_page(void *page);
+ #define clear_user_page(page, vaddr, pg)	clear_page(page)
+ 
+-#define vma_alloc_zeroed_movable_folio(vma, vaddr) \
+-	vma_alloc_folio(GFP_HIGHUSER_MOVABLE | __GFP_ZERO, 0, vma, vaddr, false)
++#define vma_alloc_zeroed_movable_folio(vma, vaddr, is_anonymous) \
++	vma_alloc_folio(GFP_HIGHUSER_MOVABLE | __GFP_ZERO, 0, vma, vaddr, false, is_anonymous)
+ 
+ extern void copy_page(void * _to, void * _from);
+ #define copy_user_page(to, from, vaddr, pg)	copy_page(to, from)
+diff --git a/arch/arm64/include/asm/page.h b/arch/arm64/include/asm/page.h
+--- a/arch/arm64/include/asm/page.h
++++ b/arch/arm64/include/asm/page.h
+@@ -30,7 +30,7 @@ void copy_highpage(struct page *to, stru
+ #define __HAVE_ARCH_COPY_HIGHPAGE
+ 
+ struct folio *vma_alloc_zeroed_movable_folio(struct vm_area_struct *vma,
+-						unsigned long vaddr);
++						unsigned long vaddr, bool is_anonymous);
+ #define vma_alloc_zeroed_movable_folio vma_alloc_zeroed_movable_folio
+ 
+ void tag_clear_highpage(struct page *to);
+diff --git a/arch/arm64/mm/fault.c b/arch/arm64/mm/fault.c
+--- a/arch/arm64/mm/fault.c
++++ b/arch/arm64/mm/fault.c
+@@ -918,7 +918,7 @@ NOKPROBE_SYMBOL(do_debug_exception);
+  * Used during anonymous page fault handling.
+  */
+ struct folio *vma_alloc_zeroed_movable_folio(struct vm_area_struct *vma,
+-						unsigned long vaddr)
++						unsigned long vaddr, bool is_anonymous)
+ {
+ 	gfp_t flags = GFP_HIGHUSER_MOVABLE | __GFP_ZERO;
+ 
+@@ -930,7 +930,7 @@ struct folio *vma_alloc_zeroed_movable_f
+ 	if (vma->vm_flags & VM_MTE)
+ 		flags |= __GFP_ZEROTAGS;
+ 
+-	return vma_alloc_folio(flags, 0, vma, vaddr, false);
++	return vma_alloc_folio(flags, 0, vma, vaddr, false, is_anonymous);
+ }
+ 
+ void tag_clear_highpage(struct page *page)
+diff --git a/arch/m68k/include/asm/page_no.h b/arch/m68k/include/asm/page_no.h
+--- a/arch/m68k/include/asm/page_no.h
++++ b/arch/m68k/include/asm/page_no.h
+@@ -13,8 +13,8 @@ extern unsigned long memory_end;
+ #define clear_user_page(page, vaddr, pg)	clear_page(page)
+ #define copy_user_page(to, from, vaddr, pg)	copy_page(to, from)
+ 
+-#define vma_alloc_zeroed_movable_folio(vma, vaddr) \
+-	vma_alloc_folio(GFP_HIGHUSER_MOVABLE | __GFP_ZERO, 0, vma, vaddr, false)
++#define vma_alloc_zeroed_movable_folio(vma, vaddr, is_anonymous) \
++	vma_alloc_folio(GFP_HIGHUSER_MOVABLE | __GFP_ZERO, 0, vma, vaddr, false, is_anonymous)
+ 
+ #define __pa(vaddr)		((unsigned long)(vaddr))
+ #define __va(paddr)		((void *)((unsigned long)(paddr)))
+diff --git a/arch/s390/include/asm/page.h b/arch/s390/include/asm/page.h
+--- a/arch/s390/include/asm/page.h
++++ b/arch/s390/include/asm/page.h
+@@ -73,8 +73,8 @@ static inline void copy_page(void *to, v
+ #define clear_user_page(page, vaddr, pg)	clear_page(page)
+ #define copy_user_page(to, from, vaddr, pg)	copy_page(to, from)
+ 
+-#define vma_alloc_zeroed_movable_folio(vma, vaddr) \
+-	vma_alloc_folio(GFP_HIGHUSER_MOVABLE | __GFP_ZERO, 0, vma, vaddr, false)
++#define vma_alloc_zeroed_movable_folio(vma, vaddr, is_anonymous) \
++	vma_alloc_folio(GFP_HIGHUSER_MOVABLE | __GFP_ZERO, 0, vma, vaddr, false, is_anonymous)
+ 
+ /*
+  * These are used to make use of C type-checking..
+diff --git a/arch/x86/include/asm/page.h b/arch/x86/include/asm/page.h
+--- a/arch/x86/include/asm/page.h
++++ b/arch/x86/include/asm/page.h
+@@ -34,8 +34,8 @@ static inline void copy_user_page(void *
+ 	copy_page(to, from);
+ }
+ 
+-#define vma_alloc_zeroed_movable_folio(vma, vaddr) \
+-	vma_alloc_folio(GFP_HIGHUSER_MOVABLE | __GFP_ZERO, 0, vma, vaddr, false)
++#define vma_alloc_zeroed_movable_folio(vma, vaddr, is_anonymous) \
++	vma_alloc_folio(GFP_HIGHUSER_MOVABLE | __GFP_ZERO, 0, vma, vaddr, false, is_anonymous)
+ 
+ #ifndef __pa
+ #define __pa(x)		__phys_addr((unsigned long)(x))
+diff --git a/include/linux/city.h b/include/linux/city.h
+new file mode 100644
+--- /dev/null
++++ b/include/linux/city.h
+@@ -0,0 +1,87 @@
++// city.h - cityhash-c
++// CityHash on C
++// Copyright (c) 2011-2012, Alexander Nusov
++//
++// - original copyright notice -
++// Copyright (c) 2011 Google, Inc.
++//
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files (the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions:
++//
++// The above copyright notice and this permission notice shall be included in
++// all copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++// THE SOFTWARE.
++//
++// CityHash, by Geoff Pike and Jyrki Alakuijala
++//
++// This file provides a few functions for hashing strings. On x86-64
++// hardware in 2011, CityHash64() is faster than other high-quality
++// hash functions, such as Murmur.  This is largely due to higher
++// instruction-level parallelism.  CityHash64() and CityHash128() also perform
++// well on hash-quality tests.
++//
++// CityHash128() is optimized for relatively long strings and returns
++// a 128-bit hash.  For strings more than about 2000 bytes it can be
++// faster than CityHash64().
++//
++// Functions in the CityHash family are not suitable for cryptography.
++//
++// WARNING: This code has not been tested on big-endian platforms!
++// It is known to work well on little-endian platforms that have a small penalty
++// for unaligned reads, such as current Intel and AMD moderate-to-high-end CPUs.
++//
++// By the way, for some hash functions, given strings a and b, the hash
++// of a+b is easily derived from the hashes of a and b.  This property
++// doesn't hold for any hash functions in this file.
++
++#ifndef CITY_HASH_H_
++#define CITY_HASH_H_
++
++// #include <stdlib.h>
++// #include <stdint.h>
++
++typedef unsigned long size_t;
++typedef unsigned char uint8;
++typedef unsigned int uint32;
++typedef unsigned long uint64;
++
++typedef struct _uint128 uint128;
++struct _uint128 {
++  uint64 first;
++  uint64 second;
++};
++
++#define Uint128Low64(x) 	(x).first
++#define Uint128High64(x)	(x).second
++
++// Hash function for a byte array.
++uint64 CityHash64(const char *buf, size_t len);
++
++// Hash function for a byte array.  For convenience, a 64-bit seed is also
++// hashed into the result.
++uint64 CityHash64WithSeed(const char *buf, size_t len, uint64 seed);
++
++// Hash function for a byte array.  For convenience, two seeds are also
++// hashed into the result.
++uint64 CityHash64WithSeeds(const char *buf, size_t len,
++                           uint64 seed0, uint64 seed1);
++
++// Hash function for a byte array.
++uint128 CityHash128(const char *s, size_t len);
++
++// Hash function for a byte array.  For convenience, a 128-bit seed is also
++// hashed into the result.
++uint128 CityHash128WithSeed(const char *s, size_t len, uint128 seed);
++
++#endif  // CITY_HASH_H_
+\ No newline at end of file
+diff --git a/include/linux/gfp.h b/include/linux/gfp.h
+--- a/include/linux/gfp.h
++++ b/include/linux/gfp.h
+@@ -203,12 +203,12 @@ static inline void arch_alloc_page(struc
+ #endif
+ 
+ struct page *__alloc_pages_noprof(gfp_t gfp, unsigned int order, int preferred_nid,
+-		nodemask_t *nodemask);
++		nodemask_t *nodemask, unsigned long vaddr, bool is_anonymous);
+ #define __alloc_pages(...)			alloc_hooks(__alloc_pages_noprof(__VA_ARGS__))
+ 
+ struct folio *__folio_alloc_noprof(gfp_t gfp, unsigned int order, int preferred_nid,
+-		nodemask_t *nodemask);
+-#define __folio_alloc(...)			alloc_hooks(__folio_alloc_noprof(__VA_ARGS__))
++		nodemask_t *nodemask, unsigned long vaddr, bool is_anonymous);
++#define __folio_alloc(...)			alloc_hooks(__folio_alloc_noprof(__VA_ARGS__, 0, false))
+ 
+ unsigned long alloc_pages_bulk_noprof(gfp_t gfp, int preferred_nid,
+ 				nodemask_t *nodemask, int nr_pages,
+@@ -266,18 +266,18 @@ __alloc_pages_node_noprof(int nid, gfp_t
+ 	VM_BUG_ON(nid < 0 || nid >= MAX_NUMNODES);
+ 	warn_if_node_offline(nid, gfp_mask);
+ 
+-	return __alloc_pages_noprof(gfp_mask, order, nid, NULL);
++	return __alloc_pages_noprof(gfp_mask, order, nid, NULL, 0, false);
+ }
+ 
+ #define  __alloc_pages_node(...)		alloc_hooks(__alloc_pages_node_noprof(__VA_ARGS__))
+ 
+ static inline
+-struct folio *__folio_alloc_node_noprof(gfp_t gfp, unsigned int order, int nid)
++struct folio *__folio_alloc_node_noprof(gfp_t gfp, unsigned int order, int nid, unsigned long vaddr, bool is_anonymous)
+ {
+ 	VM_BUG_ON(nid < 0 || nid >= MAX_NUMNODES);
+ 	warn_if_node_offline(nid, gfp);
+ 
+-	return __folio_alloc_noprof(gfp, order, nid, NULL);
++	return __folio_alloc_noprof(gfp, order, nid, NULL, vaddr, is_anonymous);
+ }
+ 
+ #define  __folio_alloc_node(...)		alloc_hooks(__folio_alloc_node_noprof(__VA_ARGS__))
+@@ -301,31 +301,31 @@ static inline struct page *alloc_pages_n
+ #ifdef CONFIG_NUMA
+ struct page *alloc_pages_noprof(gfp_t gfp, unsigned int order);
+ struct page *alloc_pages_mpol_noprof(gfp_t gfp, unsigned int order,
+-		struct mempolicy *mpol, pgoff_t ilx, int nid);
+-struct folio *folio_alloc_noprof(gfp_t gfp, unsigned int order);
++		struct mempolicy *mpol, pgoff_t ilx, int nid, unsigned long vaddr, bool is_anonymous);
++struct folio *folio_alloc_noprof(gfp_t gfp, unsigned int order, unsigned long vaddr, bool is_anonymous);
+ struct folio *vma_alloc_folio_noprof(gfp_t gfp, int order, struct vm_area_struct *vma,
+-		unsigned long addr, bool hugepage);
++		unsigned long addr, bool hugepage, bool is_anonymous);
+ #else
+ static inline struct page *alloc_pages_noprof(gfp_t gfp_mask, unsigned int order)
+ {
+ 	return alloc_pages_node_noprof(numa_node_id(), gfp_mask, order);
+ }
+ static inline struct page *alloc_pages_mpol_noprof(gfp_t gfp, unsigned int order,
+-		struct mempolicy *mpol, pgoff_t ilx, int nid)
++		struct mempolicy *mpol, pgoff_t ilx, int nid, unsigned long vaddr, bool is_anonymous)
+ {
+ 	return alloc_pages_noprof(gfp, order);
+ }
+-static inline struct folio *folio_alloc_noprof(gfp_t gfp, unsigned int order)
++static inline struct folio *folio_alloc_noprof(gfp_t gfp, unsigned int order, unsigned long vaddr, bool is_anonymous)
+ {
+-	return __folio_alloc_node(gfp, order, numa_node_id());
++	return __folio_alloc_node(gfp, order, numa_node_id(), vaddr, is_anonymous);
+ }
+-#define vma_alloc_folio_noprof(gfp, order, vma, addr, hugepage)		\
+-	folio_alloc_noprof(gfp, order)
++#define vma_alloc_folio_noprof(gfp, order, vma, addr, hugepage, is_anonymous)		\
++	folio_alloc_noprof(gfp, order, addr, is_anonymous)
+ #endif
+ 
+ #define alloc_pages(...)			alloc_hooks(alloc_pages_noprof(__VA_ARGS__))
+-#define alloc_pages_mpol(...)			alloc_hooks(alloc_pages_mpol_noprof(__VA_ARGS__))
+-#define folio_alloc(...)			alloc_hooks(folio_alloc_noprof(__VA_ARGS__))
++#define alloc_pages_mpol(...)			alloc_hooks(alloc_pages_mpol_noprof(__VA_ARGS__, false))
++#define folio_alloc(...)			alloc_hooks(folio_alloc_noprof(__VA_ARGS__, 0, false))
+ #define vma_alloc_folio(...)			alloc_hooks(vma_alloc_folio_noprof(__VA_ARGS__))
+ 
+ #define alloc_page(gfp_mask) alloc_pages(gfp_mask, 0)
+@@ -333,7 +333,7 @@ static inline struct folio *folio_alloc_
+ static inline struct page *alloc_page_vma_noprof(gfp_t gfp,
+ 		struct vm_area_struct *vma, unsigned long addr)
+ {
+-	struct folio *folio = vma_alloc_folio_noprof(gfp, 0, vma, addr, false);
++	struct folio *folio = vma_alloc_folio_noprof(gfp, 0, vma, addr, false, false);
+ 
+ 	return &folio->page;
+ }
+diff --git a/include/linux/highmem.h b/include/linux/highmem.h
+--- a/include/linux/highmem.h
++++ b/include/linux/highmem.h
+@@ -222,11 +222,11 @@ static inline void clear_user_highpage(s
+  */
+ static inline
+ struct folio *vma_alloc_zeroed_movable_folio(struct vm_area_struct *vma,
+-				   unsigned long vaddr)
++				   unsigned long vaddr, bool is_anonymous)
+ {
+ 	struct folio *folio;
+ 
+-	folio = vma_alloc_folio(GFP_HIGHUSER_MOVABLE, 0, vma, vaddr, false);
++	folio = vma_alloc_folio(GFP_HIGHUSER_MOVABLE, 0, vma, vaddr, false, is_anonymous);
+ 	if (folio)
+ 		clear_user_highpage(&folio->page, vaddr);
+ 
+diff --git a/include/linux/pagemap.h b/include/linux/pagemap.h
+--- a/include/linux/pagemap.h
++++ b/include/linux/pagemap.h
+@@ -567,7 +567,7 @@ struct folio *filemap_alloc_folio_noprof
+ #else
+ static inline struct folio *filemap_alloc_folio_noprof(gfp_t gfp, unsigned int order)
+ {
+-	return folio_alloc_noprof(gfp, order);
++	return folio_alloc_noprof(gfp, order, 0, false);
+ }
+ #endif
+ 
+diff --git a/mm/Kconfig b/mm/Kconfig
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -2,6 +2,51 @@
+ 
+ menu "Memory Management options"
+ 
++config REVELATOR_ALLOC
++	bool "Revelator hash-based anonymous page allocator"
++	depends on X86_64
++	default n
++	help
++	  Enable the Revelator O(1) hash-based fast-path in __alloc_pages()
++	  for anonymous 4 KB page allocations.  Uses CityHash to select a
++	  candidate physical frame and takes it off the buddy free list with
++	  take_page_off_buddy().  Falls back to the normal buddy allocator on
++	  any miss.
++
++	  When disabled the standard Linux buddy allocator is used unmodified.
++	  Say Y only when benchmarking the Revelator allocation strategy.
++
++config REVELATOR_NR_HASHES
++	int "Number of Revelator hash candidates per allocation"
++	depends on REVELATOR_ALLOC
++	range 1 8
++	default 1
++	help
++	  Number of independently seeded hash functions, i.e. candidate
++	  physical frames, that are probed in order for each anonymous
++	  allocation before falling back to the buddy allocator.  More
++	  candidates raise the chance of a hash-placed page at the cost of
++	  extra work on the fault path.
++
++config SPOT_ALLOC
++	bool "SPOT contiguity-aware anonymous page allocator"
++	depends on X86_64
++	default n
++	help
++	  Enable the SPOT (contiguity-aware paging) allocator for anonymous
++	  page faults.  Uses a VA-to-PA offset computed on the first anonymous
++	  fault per mm_struct: target_pfn = (VA >> PAGE_SHIFT) - offset.
++	  The offset is anchored to a large free buddy region found via a
++	  next-fit scan.  Subsequent faults attempt to allocate the exact
++	  target PFN via take_page_off_buddy(), promoting physically
++	  contiguous mappings.  Falls back to the normal buddy allocator
++	  when the target page is not free.
++
++	  When CONFIG_TRANSPARENT_HUGEPAGE is also enabled, the allocator
++	  additionally attempts contiguity-aware 2 MB allocations.
++
++	  Say Y only when benchmarking the SPOT allocation strategy.
++
+ #
+ # For some reason microblaze and nios2 hard code SWAP=n.  Hopefully we can
+ # add proper SWAP support to them, in which case this can be remove.
+diff --git a/mm/Makefile b/mm/Makefile
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -64,6 +64,7 @@ page-alloc-$(CONFIG_SHUFFLE_PAGE_ALLOCAT
+ memory-hotplug-$(CONFIG_MEMORY_HOTPLUG) += memory_hotplug.o
+ 
+ obj-y += page-alloc.o
++obj-y += city.o
+ obj-y += init-mm.o
+ obj-y += memblock.o
+ obj-y += $(memory-hotplug-y)
+diff --git a/mm/city.c b/mm/city.c
+new file mode 100644
+--- /dev/null
++++ b/mm/city.c
+@@ -0,0 +1,402 @@
++// city.c - cityhash-c
++// CityHash on C
++// Copyright (c) 2011-2012, Alexander Nusov
++//
++// - original copyright notice -
++// Copyright (c) 2011 Google, Inc.
++//
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files (the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions:
++//
++// The above copyright notice and this permission notice shall be included in
++// all copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++// THE SOFTWARE.
++//
++// CityHash, by Geoff Pike and Jyrki Alakuijala
++//
++// This file provides CityHash64() and related functions.
++//
++// It's probably possible to create even faster hash functions by
++// writing a program that systematically explores some of the space of
++// possible hash functions, by using SIMD instructions, or by
++// compromising on hash quality.
++
++
++#include <linux/city.h>
++#include <linux/string.h>
++
++static uint64 UNALIGNED_LOAD64(const char *p) {
++  uint64 result;
++  memcpy(&result, p, sizeof(result));
++  return result;
++}
++
++static uint32 UNALIGNED_LOAD32(const char *p) {
++  uint32 result;
++  memcpy(&result, p, sizeof(result));
++  return result;
++}
++
++#if !defined(WORDS_BIGENDIAN)
++
++#define uint32_in_expected_order(x) (x)
++#define uint64_in_expected_order(x) (x)
++
++#else
++
++#ifdef _MSC_VER
++#include <stdlib.h>
++#define bswap_32(x) _byteswap_ulong(x)
++#define bswap_64(x) _byteswap_uint64(x)
++
++#elif defined(__APPLE__)
++// Mac OS X / Darwin features
++#include <libkern/OSByteOrder.h>
++#define bswap_32(x) OSSwapInt32(x)
++#define bswap_64(x) OSSwapInt64(x)
++
++#else
++#include <byteswap.h>
++#endif
++
++#define uint32_in_expected_order(x) (bswap_32(x))
++#define uint64_in_expected_order(x) (bswap_64(x))
++
++#endif  // WORDS_BIGENDIAN
++
++#if !defined(LIKELY)
++#if defined(HAVE_BUILTIN_EXPECT)
++#define LIKELY(x) (__builtin_expect(!!(x), 1))
++#else
++#define LIKELY(x) (x)
++#endif
++#endif
++
++static uint64 Fetch64(const char *p) {
++  return uint64_in_expected_order(UNALIGNED_LOAD64(p));
++}
++
++static uint32 Fetch32(const char *p) {
++  return uint32_in_expected_order(UNALIGNED_LOAD32(p));
++}
++
++// Some primes between 2^63 and 2^64 for various uses.
++static const uint64 k0 = 0xc3a5c85c97cb3127ULL;
++static const uint64 k1 = 0xb492b66fbe98f273ULL;
++static const uint64 k2 = 0x9ae16a3b2f90404fULL;
++static const uint64 k3 = 0xc949d7c7509e6557ULL;
++
++// Hash 128 input bits down to 64 bits of output.
++// This is intended to be a reasonably good hash function.
++static inline uint64 Hash128to64(const uint128 x) {
++  // Murmur-inspired hashing.
++  const uint64 kMul = 0x9ddfea08eb382d69ULL;
++  uint64 a = (Uint128Low64(x) ^ Uint128High64(x)) * kMul;
++  a ^= (a >> 47);
++  uint64 b = (Uint128High64(x) ^ a) * kMul;
++  b ^= (b >> 47);
++  b *= kMul;
++  return b;
++}
++
++
++// Bitwise right rotate.  Normally this will compile to a single
++// instruction, especially if the shift is a manifest constant.
++static uint64 Rotate(uint64 val, int shift) {
++  // Avoid shifting by 64: doing so yields an undefined result.
++  return shift == 0 ? val : ((val >> shift) | (val << (64 - shift)));
++}
++
++// Equivalent to Rotate(), but requires the second arg to be non-zero.
++// On x86-64, and probably others, it's possible for this to compile
++// to a single instruction if both args are already in registers.
++static uint64 RotateByAtLeast1(uint64 val, int shift) {
++  return (val >> shift) | (val << (64 - shift));
++}
++
++static uint64 ShiftMix(uint64 val) {
++  return val ^ (val >> 47);
++}
++
++static uint64 HashLen16(uint64 u, uint64 v) {
++  uint128 result;
++  result.first = u;
++  result.second = v;
++  return Hash128to64(result);
++}
++
++static uint64 HashLen0to16(const char *s, size_t len) {
++  if (len > 8) {
++    uint64 a = Fetch64(s);
++    uint64 b = Fetch64(s + len - 8);
++    return HashLen16(a, RotateByAtLeast1(b + len, len)) ^ b;
++  }
++  if (len >= 4) {
++    uint64 a = Fetch32(s);
++    return HashLen16(len + (a << 3), Fetch32(s + len - 4));
++  }
++  if (len > 0) {
++    uint8 a = s[0];
++    uint8 b = s[len >> 1];
++    uint8 c = s[len - 1];
++    uint32 y = (uint32)(a) + ((uint32)(b) << 8);
++    uint32 z = len + ((uint32)(c) << 2);
++    return ShiftMix(y * k2 ^ z * k3) * k2;
++  }
++  return k2;
++}
++
++// This probably works well for 16-byte strings as well, but it may be overkill
++// in that case.
++static uint64 HashLen17to32(const char *s, size_t len) {
++  uint64 a = Fetch64(s) * k1;
++  uint64 b = Fetch64(s + 8);
++  uint64 c = Fetch64(s + len - 8) * k2;
++  uint64 d = Fetch64(s + len - 16) * k0;
++  return HashLen16(Rotate(a - b, 43) + Rotate(c, 30) + d,
++                   a + Rotate(b ^ k3, 20) - c + len);
++}
++
++// Return a 16-byte hash for 48 bytes.  Quick and dirty.
++// Callers do best to use "random-looking" values for a and b.
++// static pair<uint64, uint64> WeakHashLen32WithSeeds(
++static uint128 WeakHashLen32WithSeeds6(
++    uint64 w, uint64 x, uint64 y, uint64 z, uint64 a, uint64 b) {
++  a += w;
++  b = Rotate(b + a + z, 21);
++  uint64 c = a;
++  a += x;
++  a += y;
++  b += Rotate(a, 44);
++
++  uint128 result;
++  result.first = (uint64) (a + z);
++  result.second = (uint64) (b + c);
++  return result;
++}
++
++// Return a 16-byte hash for s[0] ... s[31], a, and b.  Quick and dirty.
++// static pair<uint64, uint64> WeakHashLen32WithSeeds(
++static uint128 WeakHashLen32WithSeeds(
++    const char* s, uint64 a, uint64 b) {
++  return WeakHashLen32WithSeeds6(Fetch64(s),
++                                Fetch64(s + 8),
++                                Fetch64(s + 16),
++                                Fetch64(s + 24),
++                                a,
++                                b);
++}
++
++// Return an 8-byte hash for 33 to 64 bytes.
++static uint64 HashLen33to64(const char *s, size_t len) {
++  uint64 z = Fetch64(s + 24);
++  uint64 a = Fetch64(s) + (len + Fetch64(s + len - 16)) * k0;
++  uint64 b = Rotate(a + z, 52);
++  uint64 c = Rotate(a, 37);
++  a += Fetch64(s + 8);
++  c += Rotate(a, 7);
++  a += Fetch64(s + 16);
++  uint64 vf = a + z;
++  uint64 vs = b + Rotate(a, 31) + c;
++  a = Fetch64(s + 16) + Fetch64(s + len - 32);
++  z = Fetch64(s + len - 8);
++  b = Rotate(a + z, 52);
++  c = Rotate(a, 37);
++  a += Fetch64(s + len - 24);
++  c += Rotate(a, 7);
++  a += Fetch64(s + len - 16);
++  uint64 wf = a + z;
++  uint64 ws = b + Rotate(a, 31) + c;
++  uint64 r = ShiftMix((vf + ws) * k2 + (wf + vs) * k0);
++  return ShiftMix(r * k0 + vs) * k2;
++}
++
++uint64 CityHash64(const char *s, size_t len) {
++  if (len <= 32) {
++    if (len <= 16) {
++      return HashLen0to16(s, len);
++    } else {
++      return HashLen17to32(s, len);
++    }
++  } else if (len <= 64) {
++    return HashLen33to64(s, len);
++  }
++
++  // For strings over 64 bytes we hash the end first, and then as we
++  // loop we keep 56 bytes of state: v, w, x, y, and z.
++  uint64 x = Fetch64(s + len - 40);
++  uint64 y = Fetch64(s + len - 16) + Fetch64(s + len - 56);
++  uint64 z = HashLen16(Fetch64(s + len - 48) + len, Fetch64(s + len - 24));
++  uint64 temp;
++  uint128 v = WeakHashLen32WithSeeds(s + len - 64, len, z);
++  uint128 w = WeakHashLen32WithSeeds(s + len - 32, y + k1, x);
++  x = x * k1 + Fetch64(s);
++
++  // Decrease len to the nearest multiple of 64, and operate on 64-byte chunks.
++  len = (len - 1) & ~(size_t)(63);
++  do {
++    x = Rotate(x + y + v.first + Fetch64(s + 8), 37) * k1;
++    y = Rotate(y + v.second + Fetch64(s + 48), 42) * k1;
++    x ^= w.second;
++    y += v.first + Fetch64(s + 40);
++    z = Rotate(z + w.first, 33) * k1;
++    v = WeakHashLen32WithSeeds(s, v.second * k1, x + w.first);
++    w = WeakHashLen32WithSeeds(s + 32, z + w.second, y + Fetch64(s + 16));
++    temp = z;
++    z = x;
++    x = temp;
++    s += 64;
++    len -= 64;
++  } while (len != 0);
++  return HashLen16(HashLen16(v.first, w.first) + ShiftMix(y) * k1 + z,
++                   HashLen16(v.second, w.second) + x);
++}
++
++uint64 CityHash64WithSeed(const char *s, size_t len, uint64 seed) {
++  return CityHash64WithSeeds(s, len, k2, seed);
++}
++
++uint64 CityHash64WithSeeds(const char *s, size_t len,
++                           uint64 seed0, uint64 seed1) {
++  return HashLen16(CityHash64(s, len) - seed0, seed1);
++}
++
++// A subroutine for CityHash128().  Returns a decent 128-bit hash for strings
++// of any length representable in signed long.  Based on City and Murmur.
++static uint128 CityMurmur(const char *s, size_t len, uint128 seed) {
++  uint64 a = Uint128Low64(seed);
++  uint64 b = Uint128High64(seed);
++  uint64 c = 0;
++  uint64 d = 0;
++  signed long l = len - 16;
++  if (l <= 0) {  // len <= 16
++    a = ShiftMix(a * k1) * k1;
++    c = b * k1 + HashLen0to16(s, len);
++    d = ShiftMix(a + (len >= 8 ? Fetch64(s) : c));
++  } else {  // len > 16
++    c = HashLen16(Fetch64(s + len - 8) + k1, a);
++    d = HashLen16(b + len, c + Fetch64(s + len - 16));
++    a += d;
++    do {
++      a ^= ShiftMix(Fetch64(s) * k1) * k1;
++      a *= k1;
++      b ^= a;
++      c ^= ShiftMix(Fetch64(s + 8) * k1) * k1;
++      c *= k1;
++      d ^= c;
++      s += 16;
++      l -= 16;
++    } while (l > 0);
++  }
++  a = HashLen16(a, c);
++  b = HashLen16(d, b);
++
++  uint128 result;
++  result.first = (uint64) (a ^ b);
++  result.second = (uint64) (HashLen16(b,a));
++  return result;
++}
++
++uint128 CityHash128WithSeed(const char *s, size_t len, uint128 seed) {
++  if (len < 128) {
++    return CityMurmur(s, len, seed);
++  }
++
++  // We expect len >= 128 to be the common case.  Keep 56 bytes of state:
++  // v, w, x, y, and z.
++  uint128 v, w;
++  uint64 x = Uint128Low64(seed);
++  uint64 y = Uint128High64(seed);
++  uint64 z = len * k1;
++  uint64 temp;
++  v.first = Rotate(y ^ k1, 49) * k1 + Fetch64(s);
++  v.second = Rotate(v.first, 42) * k1 + Fetch64(s + 8);
++  w.first = Rotate(y + z, 35) * k1 + x;
++  w.second = Rotate(x + Fetch64(s + 88), 53) * k1;
++
++  // This is the same inner loop as CityHash64(), manually unrolled.
++  do {
++    x = Rotate(x + y + v.first + Fetch64(s + 8), 37) * k1;
++    y = Rotate(y + v.second + Fetch64(s + 48), 42) * k1;
++    x ^= w.second;
++    y += v.first + Fetch64(s + 40);
++    z = Rotate(z + w.first, 33) * k1;
++    v = WeakHashLen32WithSeeds(s, v.second * k1, x + w.first);
++    w = WeakHashLen32WithSeeds(s + 32, z + w.second, y + Fetch64(s + 16));
++    temp = z;
++    z = x;
++    x = temp;
++    s += 64;
++    x = Rotate(x + y + v.first + Fetch64(s + 8), 37) * k1;
++    y = Rotate(y + v.second + Fetch64(s + 48), 42) * k1;
++    x ^= w.second;
++    y += v.first + Fetch64(s + 40);
++    z = Rotate(z + w.first, 33) * k1;
++    v = WeakHashLen32WithSeeds(s, v.second * k1, x + w.first);
++    w = WeakHashLen32WithSeeds(s + 32, z + w.second, y + Fetch64(s + 16));
++    temp = z;
++    z = x;
++    x = temp;
++    s += 64;
++    len -= 128;
++  } while (LIKELY(len >= 128));
++  x += Rotate(v.first + z, 49) * k0;
++  z += Rotate(w.first, 37) * k0;
++  // If 0 < len < 128, hash up to 4 chunks of 32 bytes each from the end of s.
++  size_t tail_done;
++  for (tail_done = 0; tail_done < len; ) {
++    tail_done += 32;
++    y = Rotate(x + y, 42) * k0 + v.second;
++    w.first += Fetch64(s + len - tail_done + 16);
++    x = x * k0 + w.first;
++    z += w.second + Fetch64(s + len - tail_done);
++    w.second += v.first;
++    v = WeakHashLen32WithSeeds(s + len - tail_done, v.first + z, v.second);
++  }
++  // At this point our 56 bytes of state should contain more than
++  // enough information for a strong 128-bit hash.  We use two
++  // different 56-byte-to-8-byte hashes to get a 16-byte final result.
++  x = HashLen16(x, v.first);
++  y = HashLen16(y + z, w.first);
++
++  uint128 result;
++  result.first = (uint64) (HashLen16(x + v.second, w.second) + y);
++  result.second = (uint64) HashLen16(x + w.second, y + v.second);
++  return result;
++}
++
++uint128 CityHash128(const char *s, size_t len) {
++  uint128 r;
++  if (len >= 16) {
++    r.first = (uint64) (Fetch64(s) ^ k3);
++    r.second = (uint64) (Fetch64(s + 8));
++		
++    return CityHash128WithSeed(s + 16,
++                               len - 16,
++                               r);
++
++  } else if (len >= 8) {
++    r.first = (uint64) (Fetch64(s) ^ (len * k0));
++    r.second = (uint64) (Fetch64(s + len - 8) ^ k1);
++	
++    return CityHash128WithSeed(NULL,
++                               0,
++                               r);
++  } else {
++    r.first = (uint64) k0;
++    r.second = (uint64) k1;
++    return CityHash128WithSeed(s, len, r);
++  }
++}
++
+diff --git a/mm/filemap.c b/mm/filemap.c
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -1000,12 +1000,12 @@ struct folio *filemap_alloc_folio_noprof
+ 		do {
+ 			cpuset_mems_cookie = read_mems_allowed_begin();
+ 			n = cpuset_mem_spread_node();
+-			folio = __folio_alloc_node_noprof(gfp, order, n);
++			folio = __folio_alloc_node_noprof(gfp, order, n, 0, false);
+ 		} while (!folio && read_mems_allowed_retry(cpuset_mems_cookie));
+ 
+ 		return folio;
+ 	}
+-	return folio_alloc_noprof(gfp, order);
++	return folio_alloc_noprof(gfp, order, 0, false);
+ }
+ EXPORT_SYMBOL(filemap_alloc_folio_noprof);
+ #endif
+diff --git a/mm/huge_memory.c b/mm/huge_memory.c
+--- a/mm/huge_memory.c
++++ b/mm/huge_memory.c
+@@ -1117,7 +1117,7 @@ vm_fault_t do_huge_pmd_anonymous_page(st
+ 		return ret;
+ 	}
+ 	gfp = vma_thp_gfp_mask(vma);
+-	folio = vma_alloc_folio(gfp, HPAGE_PMD_ORDER, vma, haddr, true);
++	folio = vma_alloc_folio(gfp, HPAGE_PMD_ORDER, vma, haddr, true, true);
+ 	if (unlikely(!folio)) {
+ 		count_vm_event(THP_FAULT_FALLBACK);
+ 		count_mthp_stat(HPAGE_PMD_ORDER, MTHP_STAT_ANON_FAULT_FALLBACK);
+diff --git a/mm/ksm.c b/mm/ksm.c
+--- a/mm/ksm.c
++++ b/mm/ksm.c
+@@ -3078,7 +3078,7 @@ struct folio *ksm_might_need_to_copy(str
+ 	if (!folio_test_uptodate(folio))
+ 		return folio;		/* let do_swap_page report the error */
+ 
+-	new_folio = vma_alloc_folio(GFP_HIGHUSER_MOVABLE, 0, vma, addr, false);
++	new_folio = vma_alloc_folio(GFP_HIGHUSER_MOVABLE, 0, vma, addr, false, false);
+ 	if (new_folio &&
+ 	    mem_cgroup_charge(new_folio, vma->vm_mm, GFP_KERNEL)) {
+ 		folio_put(new_folio);
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -40,6 +40,8 @@
+  * Aug/Sep 2004 Changed to four level page tables (Andi Kleen)
+  */
+ 
++#include <linux/printk.h>
++#include <linux/sched/clock.h>
+ #include <linux/kernel_stat.h>
+ #include <linux/mm.h>
+ #include <linux/mm_inline.h>
+@@ -108,6 +110,177 @@ static vm_fault_t do_fault(struct vm_fau
+ static vm_fault_t do_anonymous_page(struct vm_fault *vmf);
+ static bool vmf_pte_changed(struct vm_fault *vmf);
+ 
++/* =====================================================================
++ * Revelator per-fault ring-buffer logger
++ * ===================================================================== */
++
++#define REVELATOR_BUF_SIZE  1000000U
++
++struct anon_fault_entry {
++	u64  seq;
++	u64  latency_ns;
++	u64  start_ns;
++	u64  end_ns;
++	u32  pid;
++	u32  tid;
++	char comm[TASK_COMM_LEN]; /* 16 bytes */
++	u32  cpu;
++	u32  _pad0;
++	u64  addr;
++	u64  vma_start;
++	u64  vma_end;
++	u64  vma_flags;
++	u8   write_fault;
++	u8   zero_page_used;
++	u8   _pad1[2];
++	s32  folio_order;   /* -1 if unknown */
++	u64  pfn;           /* (u64)-1 if unknown */
++	u32  ret;           /* vm_fault_t return value */
++	u32  valid;         /* commit marker -- written last */
++};
++
++static struct anon_fault_entry *revelator_buf;
++static atomic64_t revelator_write_pos   = ATOMIC64_INIT(0);
++static atomic64_t revelator_global_seq  = ATOMIC64_INIT(0);
++static bool       revelator_enabled;    /* true after vzalloc succeeds */
++
++/*
++ * revelator_record -- called on EVERY exit path of do_anonymous_page().
++ * Must not sleep, must not allocate.
++ */
++static inline void revelator_record(u64 start_ns, u64 end_ns,
++				    struct vm_fault *vmf, vm_fault_t fault_ret,
++				    int zero_page, int f_order, u64 fpfn)
++{
++	struct anon_fault_entry *e;
++	u64 idx, seq;
++
++	if (!revelator_enabled)
++		return;
++	if (strncmp(current->comm, "stress_test", TASK_COMM_LEN) != 0)
++		return;
++
++	idx = (u64)atomic64_fetch_add(1, &revelator_write_pos);
++	seq = (u64)atomic64_fetch_add(1, &revelator_global_seq);
++	e   = &revelator_buf[idx % REVELATOR_BUF_SIZE];
++
++	/* Invalidate first so a concurrent reader skips a half-written entry */
++	smp_store_release(&e->valid, 0u);
++
++	e->seq            = seq;
++	e->latency_ns     = end_ns - start_ns;
++	e->start_ns       = start_ns;
++	e->end_ns         = end_ns;
++	e->pid            = (u32)current->tgid;
++	e->tid            = (u32)current->pid;
++	memcpy(e->comm, current->comm, TASK_COMM_LEN);
++	e->cpu            = (u32)raw_smp_processor_id();
++	e->_pad0          = 0;
++	e->addr           = (u64)vmf->address;
++	e->vma_start      = (u64)vmf->vma->vm_start;
++	e->vma_end        = (u64)vmf->vma->vm_end;
++	e->vma_flags      = (u64)vmf->vma->vm_flags;
++	e->write_fault    = (u8)(!!(vmf->flags & FAULT_FLAG_WRITE));
++	e->zero_page_used = (u8)zero_page;
++	e->_pad1[0]       = 0;
++	e->_pad1[1]       = 0;
++	e->folio_order    = (s32)f_order;
++	e->pfn            = fpfn;
++	e->ret            = (u32)fault_ret;
++
++	/* Publish -- release barrier establishes happens-before with reader */
++	smp_store_release(&e->valid, 1u);
++}
++
++/* =====================================================================
++ * Revelator debugfs CSV exporter  (read-only, seq_file based)
++ * ===================================================================== */
++
++static int revelator_csv_show(struct seq_file *m, void *v)
++{
++	u64 wpos, start_idx, count, i;
++
++	seq_puts(m, "seq,latency_ns,start_ns,end_ns,pid,tid,comm,cpu,"
++		      "addr,vma_start,vma_end,vma_flags,write_fault,ret,"
++		      "zero_page_used,folio_order,pfn\n");
++
++	if (!revelator_enabled || !revelator_buf)
++		return 0;
++
++	wpos = (u64)atomic64_read(&revelator_write_pos);
++	if (wpos == 0)
++		return 0;
++
++	if (wpos <= (u64)REVELATOR_BUF_SIZE) {
++		start_idx = 0;
++		count     = wpos;
++	} else {
++		/* Buffer wrapped: export the most-recent REVELATOR_BUF_SIZE entries */
++		start_idx = wpos - (u64)REVELATOR_BUF_SIZE;
++		count     = (u64)REVELATOR_BUF_SIZE;
++	}
++
++	for (i = 0; i < count; i++) {
++		u64 slot = (start_idx + i) % (u64)REVELATOR_BUF_SIZE;
++		struct anon_fault_entry *e = &revelator_buf[slot];
++
++		if (!smp_load_acquire(&e->valid))
++			continue;
++
++		seq_printf(m,
++			   "%llu,%llu,%llu,%llu,%u,%u,%.*s,%u,"
++			   "0x%llx,0x%llx,0x%llx,0x%llx,%u,0x%x,%u,%d,%llu\n",
++			   e->seq, e->latency_ns, e->start_ns, e->end_ns,
++			   e->pid, e->tid,
++			   (int)TASK_COMM_LEN, e->comm,
++			   e->cpu,
++			   e->addr, e->vma_start, e->vma_end, e->vma_flags,
++			   (unsigned)e->write_fault, e->ret,
++			   (unsigned)e->zero_page_used, e->folio_order, e->pfn);
++	}
++	return 0;
++}
++
++static int revelator_csv_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, revelator_csv_show, NULL);
++}
++
++static const struct file_operations revelator_csv_fops = {
++	.owner   = THIS_MODULE,
++	.open    = revelator_csv_open,
++	.read    = seq_read,
++	.llseek  = seq_lseek,
++	.release = single_release,
++};
++
++static int __init revelator_init(void)
++{
++	struct dentry *dir;
++
++	revelator_buf = vzalloc(sizeof(struct anon_fault_entry) *
++				REVELATOR_BUF_SIZE);
++	if (!revelator_buf) {
++		pr_warn("revelator: vzalloc failed -- logging disabled\n");
++		return 0;
++	}
++	revelator_enabled = true;
++	pr_info("revelator: ring buffer ready (%zu MB, %u slots)\n",
++		(sizeof(struct anon_fault_entry) * REVELATOR_BUF_SIZE) >> 20,
++		REVELATOR_BUF_SIZE);
++
++	dir = debugfs_create_dir("revelator", NULL);
++	if (IS_ERR_OR_NULL(dir)) {
++		pr_warn("revelator: debugfs_create_dir failed\n");
++		return 0;
++	}
++	debugfs_create_file("anon_faults_csv", 0444, dir, NULL,
++			    &revelator_csv_fops);
++	pr_info("revelator: debugfs -> /sys/kernel/debug/revelator/anon_faults_csv\n");
++	return 0;
++}
++late_initcall(revelator_init);
++/* END Revelator ring-buffer */
+ /*
+  * Return true if the original pte was a uffd-wp pte marker (so the pte was
+  * wr-protected).
+@@ -1040,15 +1213,16 @@ copy_pte:
+ }
+ 
+ static inline struct folio *folio_prealloc(struct mm_struct *src_mm,
+-		struct vm_area_struct *vma, unsigned long addr, bool need_zero)
++		struct vm_area_struct *vma, unsigned long addr, bool need_zero,
++		bool is_anonymous)
+ {
+ 	struct folio *new_folio;
+ 
+ 	if (need_zero)
+-		new_folio = vma_alloc_zeroed_movable_folio(vma, addr);
++		new_folio = vma_alloc_zeroed_movable_folio(vma, addr, is_anonymous);
+ 	else
+ 		new_folio = vma_alloc_folio(GFP_HIGHUSER_MOVABLE, 0, vma,
+-					    addr, false);
++					    addr, false, is_anonymous);
+ 
+ 	if (!new_folio)
+ 		return NULL;
+@@ -1189,7 +1363,7 @@ again:
+ 	} else if (ret == -EBUSY) {
+ 		goto out;
+ 	} else if (ret ==  -EAGAIN) {
+-		prealloc = folio_prealloc(src_mm, src_vma, addr, false);
++		prealloc = folio_prealloc(src_mm, src_vma, addr, false, false);
+ 		if (!prealloc)
+ 			return -ENOMEM;
+ 	} else if (ret < 0) {
+@@ -3282,7 +3456,7 @@ static vm_fault_t wp_page_copy(struct vm
+ 		goto out;
+ 
+ 	pfn_is_zero = is_zero_pfn(pte_pfn(vmf->orig_pte));
+-	new_folio = folio_prealloc(mm, vma, vmf->address, pfn_is_zero);
++	new_folio = folio_prealloc(mm, vma, vmf->address, pfn_is_zero,false);
+ 	if (!new_folio)
+ 		goto oom;
+ 
+@@ -4036,7 +4210,7 @@ vm_fault_t do_swap_page(struct vm_fault
+ 
+ 			/* skip swapcache */
+ 			folio = vma_alloc_folio(GFP_HIGHUSER_MOVABLE, 0,
+-						vma, vmf->address, false);
++						vma, vmf->address, false, false);
+ 			page = &folio->page;
+ 			if (folio) {
+ 				__folio_set_locked(folio);
+@@ -4376,7 +4550,7 @@ static struct folio *alloc_anon_folio(st
+ 	gfp = vma_thp_gfp_mask(vma);
+ 	while (orders) {
+ 		addr = ALIGN_DOWN(vmf->address, PAGE_SIZE << order);
+-		folio = vma_alloc_folio(gfp, order, vma, addr, true);
++		folio = vma_alloc_folio(gfp, order, vma, addr, true, true);
+ 		if (folio) {
+ 			if (mem_cgroup_charge(folio, vma->vm_mm, gfp)) {
+ 				count_mthp_stat(order, MTHP_STAT_ANON_FAULT_FALLBACK_CHARGE);
+@@ -4394,7 +4568,7 @@ next:
+ 
+ fallback:
+ #endif
+-	return folio_prealloc(vma->vm_mm, vma, vmf->address, true);
++	return folio_prealloc(vma->vm_mm, vma, vmf->address, true, true);
+ }
+ 
+ /*
+@@ -4404,6 +4578,13 @@ fallback:
+  */
+ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
+ {
++	u64 start, end;
++	int  _zp   = 0;           /* zero_page_used */
++	int  _fo   = -1;          /* folio_order    */
++	u64  _fpfn = (u64)(-1ULL);/* pfn            */
++
++	start = local_clock();
++
+ 	struct vm_area_struct *vma = vmf->vma;
+ 	unsigned long addr = vmf->address;
+ 	struct folio *folio;
+@@ -4413,19 +4594,27 @@ static vm_fault_t do_anonymous_page(stru
+ 	int i;
+ 
+ 	/* File mapping without ->vm_ops ? */
+-	if (vma->vm_flags & VM_SHARED)
++	if (vma->vm_flags & VM_SHARED) {
++		end = local_clock();
++		revelator_record(start, end, vmf, VM_FAULT_SIGBUS, _zp, _fo, _fpfn);
+ 		return VM_FAULT_SIGBUS;
++	}
+ 
+ 	/*
+ 	 * Use pte_alloc() instead of pte_alloc_map(), so that OOM can
+ 	 * be distinguished from a transient failure of pte_offset_map().
+ 	 */
+-	if (pte_alloc(vma->vm_mm, vmf->pmd))
++	if (pte_alloc(vma->vm_mm, vmf->pmd)) {
++		end = local_clock();
++		revelator_record(start, end, vmf, VM_FAULT_OOM, _zp, _fo, _fpfn);
+ 		return VM_FAULT_OOM;
++	}
+ 
+ 	/* Use the zero-page for reads */
+ 	if (!(vmf->flags & FAULT_FLAG_WRITE) &&
+ 			!mm_forbids_zeropage(vma->vm_mm)) {
++		_zp   = 1;
++		_fpfn = (u64)my_zero_pfn(vmf->address);
+ 		entry = pte_mkspecial(pfn_pte(my_zero_pfn(vmf->address),
+ 						vma->vm_page_prot));
+ 		vmf->pte = pte_offset_map_lock(vma->vm_mm, vmf->pmd,
+@@ -4441,23 +4630,39 @@ static vm_fault_t do_anonymous_page(stru
+ 			goto unlock;
+ 		/* Deliver the page fault to userland, check inside PT lock */
+ 		if (userfaultfd_missing(vma)) {
++			vm_fault_t final_fault;
++
+ 			pte_unmap_unlock(vmf->pte, vmf->ptl);
+-			return handle_userfault(vmf, VM_UFFD_MISSING);
++			final_fault = handle_userfault(vmf, VM_UFFD_MISSING);
++			end = local_clock();
++			revelator_record(start, end, vmf, final_fault, _zp, _fo, _fpfn);
++			return final_fault;
+ 		}
+ 		goto setpte;
+ 	}
+ 
+ 	/* Allocate our own private page. */
+ 	ret = vmf_anon_prepare(vmf);
+-	if (ret)
++	if (ret) {
++		end = local_clock();
++		revelator_record(start, end, vmf, ret, _zp, _fo, _fpfn);
+ 		return ret;
++	}
++
+ 	/* Returns NULL on OOM or ERR_PTR(-EAGAIN) if we must retry the fault */
+ 	folio = alloc_anon_folio(vmf);
+-	if (IS_ERR(folio))
++	if (IS_ERR(folio)) {
++		end = local_clock();
++		revelator_record(start, end, vmf, 0, _zp, _fo, _fpfn);
+ 		return 0;
++	}
+ 	if (!folio)
+ 		goto oom;
+ 
++	/* Capture folio metadata immediately -- before any folio_put */
++	_fo   = folio_order(folio);
++	_fpfn = (u64)page_to_pfn(&folio->page);
++
+ 	nr_pages = folio_nr_pages(folio);
+ 	addr = ALIGN_DOWN(vmf->address, nr_pages * PAGE_SIZE);
+ 
+@@ -4491,9 +4696,14 @@ static vm_fault_t do_anonymous_page(stru
+ 
+ 	/* Deliver the page fault to userland, check inside PT lock */
+ 	if (userfaultfd_missing(vma)) {
++		vm_fault_t fault_final;
++
+ 		pte_unmap_unlock(vmf->pte, vmf->ptl);
+ 		folio_put(folio);
+-		return handle_userfault(vmf, VM_UFFD_MISSING);
++		fault_final = handle_userfault(vmf, VM_UFFD_MISSING);
++		end = local_clock();
++		revelator_record(start, end, vmf, fault_final, _zp, _fo, _fpfn);
++		return fault_final;
+ 	}
+ 
+ 	folio_ref_add(folio, nr_pages - 1);
+@@ -4513,11 +4723,15 @@ setpte:
+ unlock:
+ 	if (vmf->pte)
+ 		pte_unmap_unlock(vmf->pte, vmf->ptl);
++	end = local_clock();
++	revelator_record(start, end, vmf, ret, _zp, _fo, _fpfn);
+ 	return ret;
+ release:
+ 	folio_put(folio);
+ 	goto unlock;
+ oom:
++	end = local_clock();
++	revelator_record(start, end, vmf, VM_FAULT_OOM, _zp, _fo, _fpfn);
+ 	return VM_FAULT_OOM;
+ }
+ 
+@@ -4942,7 +5156,7 @@ static vm_fault_t do_cow_fault(struct vm
+ 	if (ret)
+ 		return ret;
+ 
+-	folio = folio_prealloc(vma->vm_mm, vma, vmf->address, false);
++	folio = folio_prealloc(vma->vm_mm, vma, vmf->address, false, false);
+ 	if (!folio)
+ 		return VM_FAULT_OOM;
+ 
+@@ -5492,9 +5706,14 @@ retry_pud:
+ 	if (pmd_none(*vmf.pmd) &&
+ 	    thp_vma_allowable_order(vma, vm_flags,
+ 				TVA_IN_PF | TVA_ENFORCE_SYSFS, PMD_ORDER)) {
++		u64 _thp_start = local_clock();
+ 		ret = create_huge_pmd(&vmf);
+-		if (!(ret & VM_FAULT_FALLBACK))
++		if (!(ret & VM_FAULT_FALLBACK)) {
++			u64 _thp_end = local_clock();
++			revelator_record(_thp_start, _thp_end, &vmf, ret,
++					 0, PMD_ORDER, (u64)(-1ULL));
+ 			return ret;
++		}
+ 	} else {
+ 		vmf.orig_pmd = pmdp_get_lockless(vmf.pmd);
+ 
+diff --git a/mm/mempolicy.c b/mm/mempolicy.c
+--- a/mm/mempolicy.c
++++ b/mm/mempolicy.c
+@@ -1235,7 +1235,7 @@ static struct folio *alloc_migration_tar
+ 	else
+ 		gfp = GFP_HIGHUSER_MOVABLE | __GFP_RETRY_MAYFAIL | __GFP_COMP;
+ 
+-	page = alloc_pages_mpol(gfp, order, pol, ilx, nid);
++	page = alloc_pages_mpol(gfp, order, pol, ilx, nid, 0);
+ 	return page_rmappable_folio(page);
+ }
+ #else
+@@ -2201,9 +2201,9 @@ static struct page *alloc_pages_preferre
+ 	 */
+ 	preferred_gfp = gfp | __GFP_NOWARN;
+ 	preferred_gfp &= ~(__GFP_DIRECT_RECLAIM | __GFP_NOFAIL);
+-	page = __alloc_pages_noprof(preferred_gfp, order, nid, nodemask);
++	page = __alloc_pages_noprof(preferred_gfp, order, nid, nodemask, 0, false);
+ 	if (!page)
+-		page = __alloc_pages_noprof(gfp, order, nid, NULL);
++		page = __alloc_pages_noprof(gfp, order, nid, NULL, 0, false);
+ 
+ 	return page;
+ }
+@@ -2219,7 +2219,7 @@ static struct page *alloc_pages_preferre
+  * Return: The page on success or NULL if allocation fails.
+  */
+ struct page *alloc_pages_mpol_noprof(gfp_t gfp, unsigned int order,
+-		struct mempolicy *pol, pgoff_t ilx, int nid)
++		struct mempolicy *pol, pgoff_t ilx, int nid, unsigned long vaddr, bool is_anonymous)
+ {
+ 	nodemask_t *nodemask;
+ 	struct page *page;
+@@ -2262,7 +2262,7 @@ struct page *alloc_pages_mpol_noprof(gfp
+ 		}
+ 	}
+ 
+-	page = __alloc_pages_noprof(gfp, order, nid, nodemask);
++	page = __alloc_pages_noprof(gfp, order, nid, nodemask, vaddr, is_anonymous);
+ 
+ 	if (unlikely(pol->mode == MPOL_INTERLEAVE) && page) {
+ 		/* skip NUMA_INTERLEAVE_HIT update if numa stats is disabled */
+@@ -2294,7 +2294,7 @@ struct page *alloc_pages_mpol_noprof(gfp
+  * Return: The folio on success or NULL if allocation fails.
+  */
+ struct folio *vma_alloc_folio_noprof(gfp_t gfp, int order, struct vm_area_struct *vma,
+-		unsigned long addr, bool hugepage)
++		unsigned long addr, bool hugepage, bool is_anonymous)
+ {
+ 	struct mempolicy *pol;
+ 	pgoff_t ilx;
+@@ -2302,7 +2302,7 @@ struct folio *vma_alloc_folio_noprof(gfp
+ 
+ 	pol = get_vma_policy(vma, addr, order, &ilx);
+ 	page = alloc_pages_mpol_noprof(gfp | __GFP_COMP, order,
+-				       pol, ilx, numa_node_id());
++				       pol, ilx, numa_node_id(), addr, is_anonymous);
+ 	mpol_cond_put(pol);
+ 	return page_rmappable_folio(page);
+ }
+@@ -2334,13 +2334,22 @@ struct page *alloc_pages_noprof(gfp_t gf
+ 		pol = get_task_policy(current);
+ 
+ 	return alloc_pages_mpol_noprof(gfp, order, pol, NO_INTERLEAVE_INDEX,
+-				       numa_node_id());
++				       numa_node_id(), 0, false);
+ }
+ EXPORT_SYMBOL(alloc_pages_noprof);
+ 
+-struct folio *folio_alloc_noprof(gfp_t gfp, unsigned int order)
++struct folio *folio_alloc_noprof(gfp_t gfp, unsigned int order,
++		unsigned long vaddr, bool is_anonymous)
+ {
+-	return page_rmappable_folio(alloc_pages_noprof(gfp | __GFP_COMP, order));
++	struct mempolicy *pol = &default_policy;
++
++	if (!in_interrupt() && !(gfp & __GFP_THISNODE))
++		pol = get_task_policy(current);
++
++	return page_rmappable_folio(
++		alloc_pages_mpol_noprof(gfp | __GFP_COMP, order, pol,
++					NO_INTERLEAVE_INDEX, numa_node_id(),
++					vaddr, is_anonymous));
+ }
+ EXPORT_SYMBOL(folio_alloc_noprof);
+ 
+diff --git a/mm/migrate.c b/mm/migrate.c
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -2554,7 +2554,7 @@ static struct folio *alloc_misplaced_dst
+ 			__GFP_NOWARN;
+ 		gfp &= ~__GFP_RECLAIM;
+ 	}
+-	return __folio_alloc_node(gfp, order, nid);
++	return __folio_alloc_node(gfp, order, nid, 0, false);
+ }
+ 
+ /*
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -15,6 +15,7 @@
+  *          (lots of bits borrowed from Ingo Molnar & Andrew Morton)
+  */
+ 
++#include <linux/mmzone.h>
+ #include <linux/stddef.h>
+ #include <linux/mm.h>
+ #include <linux/highmem.h>
+@@ -59,6 +60,96 @@
+ #include "internal.h"
+ #include "shuffle.h"
+ #include "page_reporting.h"
++#include <linux/memcontrol.h>
++#include <linux/page-flags.h>
++#include <linux/random.h>
++#include <linux/city.h>
++
++/* =====================================================================
++ * Revelator hash-based allocator (CONFIG_REVELATOR_ALLOC)
++ *
++ * On an anonymous page fault the faulting virtual address is hashed
++ * (CityHash64, per-boot random seeds) into NUMBER_OF_HASHES candidate
++ * physical frames.  The first candidate that is free is taken straight
++ * off the buddy free lists; if none is free the allocation falls back
++ * to the regular buddy path.
++ * ===================================================================== */
++#ifdef CONFIG_REVELATOR_ALLOC
++#define NUMBER_OF_HASHES CONFIG_REVELATOR_NR_HASHES
++#define HASH_ENABLED true
++#else
++#define NUMBER_OF_HASHES 1
++#define HASH_ENABLED false
++#endif
++/* Statistics (not synchronised; for coarse debugging only). */
++static unsigned long total_allocs;
++static unsigned long total_tries;
++static unsigned long hit_allocs;
++static unsigned long hash_stats[NUMBER_OF_HASHES];
++static unsigned long hash_seeds[NUMBER_OF_HASHES];
++
++/* =====================================================================
++ * SPOT contiguity-aware allocator (CONFIG_SPOT_ALLOC)
++ *
++ * Algorithm (ported from contiguity-isca2020 / Linux 4.19.60):
++ *   target_pfn = (fault_VA >> PAGE_SHIFT) - offset
++ *
++ * On the first anonymous fault for a given mm_struct, a next-fit scan
++ * over zone freelists locates a large contiguous free region and the
++ * offset is computed as: (VA >> PAGE_SHIFT) - region_start_pfn.
++ * All subsequent anonymous faults in the same mm derive a target PFN
++ * from this offset and attempt take_page_off_buddy() on it.  On miss
++ * the normal buddy allocator is used.
++ * ===================================================================== */
++#ifdef CONFIG_SPOT_ALLOC
++
++#define SPOT_TABLE_BITS 8
++#define SPOT_TABLE_SIZE (1 << SPOT_TABLE_BITS)
++
++struct spot_offset_entry {
++	struct mm_struct *mm;
++	long offset;
++};
++
++static struct spot_offset_entry spot_offset_table[SPOT_TABLE_SIZE];
++static DEFINE_SPINLOCK(spot_lock);
++
++static inline unsigned int spot_hash_mm(struct mm_struct *mm)
++{
++	return ((unsigned long)mm >> 4) & (SPOT_TABLE_SIZE - 1);
++}
++
++static inline long spot_lookup_offset(struct mm_struct *mm)
++{
++	unsigned int idx = spot_hash_mm(mm);
++
++	if (READ_ONCE(spot_offset_table[idx].mm) == mm)
++		return READ_ONCE(spot_offset_table[idx].offset);
++	return LONG_MAX; /* sentinel: no offset yet */
++}
++
++static void spot_store_offset(struct mm_struct *mm, long offset)
++{
++	unsigned int idx = spot_hash_mm(mm);
++	unsigned long flags;
++
++	spin_lock_irqsave(&spot_lock, flags);
++	spot_offset_table[idx].mm = mm;
++	spot_offset_table[idx].offset = offset;
++	spin_unlock_irqrestore(&spot_lock, flags);
++}
++
++/* spot_next_fit_pfn() and spot_take_thp_off_buddy() are defined later in
++ * this file (after del_page_from_free_list / get_pfnblock_migratetype). */
++static unsigned long spot_next_fit_pfn(int nid);
++#if defined(CONFIG_TRANSPARENT_HUGEPAGE)
++static struct page *spot_take_thp_off_buddy(unsigned long pfn);
++#endif
++
++#define SPOT_ALLOC_ENABLED true
++#else
++#define SPOT_ALLOC_ENABLED false
++#endif /* CONFIG_SPOT_ALLOC */
+ 
+ /* Free Page Internal flags: for internal, non-pcp variants of free_pages(). */
+ typedef int __bitwise fpi_t;
+@@ -572,8 +663,21 @@ void prep_compound_page(struct page *pag
+ 
+ static inline void set_buddy_order(struct page *page, unsigned int order)
+ {
++	unsigned long head_pfn = page_to_pfn(page);
++	unsigned long i;
++
+ 	set_page_private(page, order);
+ 	__SetPageBuddy(page);
++
++	/*
++	 * O(1) tail encoding: store (head_pfn << 1) | 1 in page->private for
++	 * each tail page so that is_free_buddy_page() and take_page_off_buddy()
++	 * can find the head in O(1) without scanning all orders.
++	 * PageBuddy is NOT set on tail pages; head-only PageBuddy semantics
++	 * are preserved for all existing kernel call sites.
++	 */
++	for (i = 1; i < (1UL << order); i++)
++		set_page_private(&page[i], (head_pfn << 1) | 1UL);
+ }
+ 
+ #ifdef CONFIG_COMPACTION
+@@ -682,6 +786,8 @@ static inline void move_to_free_list(str
+ static inline void __del_page_from_free_list(struct page *page, struct zone *zone,
+ 					     unsigned int order, int migratetype)
+ {
++	unsigned long i;
++
+         VM_WARN_ONCE(get_pageblock_migratetype(page) != migratetype,
+ 		     "page type is %lu, passed migratetype is %d (nr=%d)\n",
+ 		     get_pageblock_migratetype(page), migratetype, 1 << order);
+@@ -691,6 +797,14 @@ static inline void __del_page_from_free_
+ 		__ClearPageReported(page);
+ 
+ 	list_del(&page->buddy_list);
++
++	/*
++	 * Clear tail encodings before repurposing these pages.  Allocated
++	 * pages must not carry stale (head_pfn<<1)|1 in page->private.
++	 */
++	for (i = 1; i < (1UL << order); i++)
++		set_page_private(&page[i], 0);
++
+ 	__ClearPageBuddy(page);
+ 	set_page_private(page, 0);
+ 	zone->free_area[order].nr_free--;
+@@ -4627,7 +4741,7 @@ failed_irq:
+ 	pcp_trylock_finish(UP_flags);
+ 
+ failed:
+-	page = __alloc_pages_noprof(gfp, 0, preferred_nid, nodemask);
++	page = __alloc_pages_noprof(gfp, 0, preferred_nid, nodemask, 0, false);
+ 	if (page) {
+ 		if (page_list)
+ 			list_add(&page->lru, page_list);
+@@ -4640,20 +4754,482 @@ failed:
+ }
+ EXPORT_SYMBOL_GPL(alloc_pages_bulk_noprof);
+ 
++/* =====================================================================
++ * SPOT allocator function definitions (forward-declared near file top).
++ * Placed here because they need del_page_from_free_list() and
++ * get_pfnblock_migratetype() which are static and defined above.
++ * ===================================================================== */
++#ifdef CONFIG_SPOT_ALLOC
++
++static unsigned long spot_next_fit_pfn(int nid)
++{
++	struct zone *zone;
++
++	for_each_populated_zone(zone) {
++		unsigned long flags;
++		int order, mt;
++
++		if (nid != NUMA_NO_NODE && zone_to_nid(zone) != nid)
++			continue;
++
++		spin_lock_irqsave(&zone->lock, flags);
++		for (order = MAX_PAGE_ORDER; order >= MAX_PAGE_ORDER - 3;
++		     order--) {
++			struct free_area *area = &zone->free_area[order];
++
++			for (mt = 0; mt < MIGRATE_TYPES; mt++) {
++				struct page *pg;
++
++				if (list_empty(&area->free_list[mt]))
++					continue;
++				pg = list_first_entry(&area->free_list[mt],
++						      struct page, lru);
++				spin_unlock_irqrestore(&zone->lock, flags);
++				return page_to_pfn(pg);
++			}
++		}
++		spin_unlock_irqrestore(&zone->lock, flags);
++	}
++	return 0;
++}
++
++#if defined(CONFIG_TRANSPARENT_HUGEPAGE)
++static struct page *spot_take_thp_off_buddy(unsigned long pfn)
++{
++	struct page *head;
++	struct zone *zone;
++	unsigned long flags;
++	int migratetype;
++
++	if (!pfn_valid(pfn))
++		return NULL;
++
++	head = pfn_to_page(pfn);
++	zone = page_zone(head);
++
++	spin_lock_irqsave(&zone->lock, flags);
++
++	if (!PageBuddy(head))
++		goto fail;
++	if (buddy_order(head) != HPAGE_PMD_ORDER)
++		goto fail;
++	if (!zone_spans_pfn(zone, pfn) ||
++	    !zone_spans_pfn(zone, pfn + HPAGE_PMD_NR - 1))
++		goto fail;
++
++	migratetype = get_pfnblock_migratetype(head, pfn);
++	del_page_from_free_list(head, zone, HPAGE_PMD_ORDER, migratetype);
++
++	spin_unlock_irqrestore(&zone->lock, flags);
++	return head;
++
++fail:
++	spin_unlock_irqrestore(&zone->lock, flags);
++	return NULL;
++}
++#endif /* CONFIG_TRANSPARENT_HUGEPAGE */
++
++#endif /* CONFIG_SPOT_ALLOC */
++
++static inline int is_canonical_address(unsigned long addr)
++{
++	return (addr <= 0x00007FFFFFFFFFFF) || (addr >= 0xFFFF800000000000);
++}
++
++#if defined(CONFIG_REVELATOR_ALLOC) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
++/*
++ * revelator_take_thp_off_buddy - Remove a HPAGE_PMD_ORDER-aligned buddy block
++ * from the free list and return the head page.
++ *
++ * Under zone->lock: verifies the head pfn is in buddy at exactly
++ * HPAGE_PMD_ORDER, then removes it via del_page_from_free_list.
++ * Returns the head page on success, NULL otherwise.
++ * Caller must call prep_new_page() with __GFP_COMP after this returns.
++ */
++static struct page *revelator_take_thp_off_buddy(unsigned long pfn)
++{
++	struct page *head;
++	struct zone *zone;
++	unsigned long flags;
++	int migratetype;
++
++	if (!pfn_valid(pfn))
++		return NULL;
++
++	head = pfn_to_page(pfn);
++	zone = page_zone(head);
++
++	spin_lock_irqsave(&zone->lock, flags);
++
++	/* Head must be in the buddy free list at exactly HPAGE_PMD_ORDER */
++	if (!PageBuddy(head))
++		goto fail_unlock;
++	if (buddy_order(head) != HPAGE_PMD_ORDER)
++		goto fail_unlock;
++	/* Ensure the entire 2MB span is within the zone */
++	if (!zone_spans_pfn(zone, pfn) ||
++	    !zone_spans_pfn(zone, pfn + HPAGE_PMD_NR - 1))
++		goto fail_unlock;
++
++	migratetype = get_pfnblock_migratetype(head, pfn);
++	del_page_from_free_list(head, zone, HPAGE_PMD_ORDER, migratetype);
++
++	spin_unlock_irqrestore(&zone->lock, flags);
++	return head;
++
++fail_unlock:
++	spin_unlock_irqrestore(&zone->lock, flags);
++	return NULL;
++}
++#endif /* CONFIG_REVELATOR_ALLOC && CONFIG_TRANSPARENT_HUGEPAGE */
++
+ /*
+  * This is the 'heart' of the zoned buddy allocator.
+  */
+ struct page *__alloc_pages_noprof(gfp_t gfp, unsigned int order,
+-				      int preferred_nid, nodemask_t *nodemask)
++				      int preferred_nid, nodemask_t *nodemask,
++				      unsigned long vaddr, bool is_anonymous)
+ {
+ 	struct page *page;
+ 	unsigned int alloc_flags = ALLOC_WMARK_LOW;
+ 	gfp_t alloc_gfp; /* The gfp_t that was actually used for allocation */
+ 	struct alloc_context ac = { };
++	bool hash_alloc = HASH_ENABLED;
++
++	/* Draw the per-boot hash seeds on the very first allocation. */
++	if (total_tries == 0) {
++		for (int i = 0; i < NUMBER_OF_HASHES; i++) {
++			hash_stats[i] = 0;
++			hash_seeds[i] = get_random_u64();
++		}
++	}
++	total_tries++;
++
++	if (vaddr != 0 && hash_alloc && is_anonymous) {
++		total_allocs++;
++#if defined(CONFIG_REVELATOR_ALLOC) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
++		/*
++		 * Revelator+THP fast-path: try a hashed 2MB allocation FIRST
++		 * for anonymous faults that request HPAGE_PMD_ORDER pages.
++		 *
++		 * Policy (in priority order):
++		 *   1) Hashed 2MB candidate (this block)
++		 *   2) Normal THP allocation (falls through to get_page_from_freelist
++		 *      with THP enabled)
++		 *   3) Hashed 4KB (existing loop below)
++		 *   4) Vanilla buddy 4KB
++		 */
++		if (order == HPAGE_PMD_ORDER) {
++			/*
++			 * Build alloc context once for the whole probe loop.
++			 * prepare_alloc_pages() is idempotent and the normal
++			 * buddy path re-initialises ac/alloc_flags anyway.
++			 */
++			struct alloc_context ac_thp = {};
++			gfp_t thp_alloc_gfp = gfp | __GFP_COMP;
++			unsigned int thp_alloc_flags = ALLOC_WMARK_LOW;
++
++			if (prepare_alloc_pages(thp_alloc_gfp, HPAGE_PMD_ORDER,
++						preferred_nid, nodemask,
++						&ac_thp, &thp_alloc_gfp,
++						&thp_alloc_flags)) {
++				/* 2MB-align the faulting virtual address */
++				unsigned long vaddr2m =
++					vaddr &
++					~((unsigned long)((HPAGE_PMD_NR
++							   << PAGE_SHIFT) -
++							  1));
++
++				for (int i = 0; i < NUMBER_OF_HASHES; i++) {
++					/*
++					 * Hash the raw bytes of the
++					 * 2MB-aligned vaddr.
++					 */
++					unsigned long cand_addr =
++						CityHash64WithSeed(
++							(const char *)&vaddr2m,
++							sizeof(vaddr2m),
++							hash_seeds[i]) &
++						0x1ffffffff;
++
++					/*
++					 * Derive a PFN and align it down to
++					 * HPAGE_PMD_NR (512-page = 2MB)
++					 * boundary.
++					 */
++					unsigned long cand_pfn =
++						((cand_addr >> PAGE_SHIFT) &
++						 ((1 << PFN_SECTION_SHIFT) -
++						  1)) |
++						((((cand_addr >> PAGE_SHIFT) >>
++						   PFN_SECTION_SHIFT) %
++						  48)
++						 << PFN_SECTION_SHIFT);
++					/* Align down to 2MB boundary */
++					cand_pfn &=
++						~((unsigned long)(HPAGE_PMD_NR -
++								  1));
++
++					/* Sanity checks before locking */
++					if (!is_canonical_address(
++						    cand_pfn << PAGE_SHIFT))
++						continue;
++					if (cand_pfn <= 0xff)
++						continue;
++					if (PHYS_PFN(PFN_PHYS(cand_pfn)) !=
++					    cand_pfn)
++						continue;
++					if (pfn_to_section_nr(cand_pfn) >=
++					    NR_MEM_SECTIONS)
++						continue;
++
++					struct mem_section *ms_thp =
++						__pfn_to_section(cand_pfn);
++					if (!(ms_thp->section_mem_map &
++					      SECTION_HAS_MEM_MAP))
++						continue;
++
++					if (!pfn_valid(cand_pfn))
++						continue;
++
++					/*
++					 * Lock-protected: verify head is
++					 * free at HPAGE_PMD_ORDER and remove.
++					 */
++					struct page *thp_page =
++						revelator_take_thp_off_buddy(
++							cand_pfn);
++					if (!thp_page)
++						continue;
++
++					/* Prepare as a compound (THP) page */
++					prep_new_page(thp_page, HPAGE_PMD_ORDER,
++						      thp_alloc_gfp,
++						      thp_alloc_flags);
++					get_page(thp_page);
++
++					hit_allocs++;
++					hash_stats[i]++;
++					page = thp_page;
++					goto out;
++				}
++			}
++		}
++#endif /* CONFIG_REVELATOR_ALLOC && CONFIG_TRANSPARENT_HUGEPAGE */
++
++		for (int i = 0; i < NUMBER_OF_HASHES; i++) {
++			struct mem_section *ms;
++			struct page *new_page;
++			unsigned long starting_addr, physical_frame;
++
++			/*
++			 * Hash the raw 8 bytes of the faulting virtual address
++			 * (CityHash takes its fast HashLen0to16 path) and keep
++			 * 33 bits, i.e. a candidate physical address below 8GB.
++			 */
++			starting_addr = CityHash64WithSeed((const char *)&vaddr,
++							   sizeof(vaddr),
++							   hash_seeds[i]) &
++					0x1ffffffff;
++
++			/*
++			 * Fold the candidate into a PFN: keep the offset within
++			 * the memory section and wrap the section number into
++			 * the first 48 sections.
++			 */
++			physical_frame =
++				((starting_addr >> PAGE_SHIFT) &
++				 ((1 << PFN_SECTION_SHIFT) - 1)) |
++				((((starting_addr >> PAGE_SHIFT) >>
++				   PFN_SECTION_SHIFT) % 48) << PFN_SECTION_SHIFT);
++			new_page = pfn_to_page(physical_frame);
++
++			if (!is_canonical_address(physical_frame << PAGE_SHIFT))
++				continue;
++			if (physical_frame <= 0xff)
++				continue;
++
++			/*
++			 * Ensure the upper PAGE_SHIFT bits are clear in the
++			 * pfn. Else it might lead to false positives when
++			 * some of the upper bits are set, but the lower bits
++			 * match a valid pfn.
++			 */
++			if (PHYS_PFN(PFN_PHYS(physical_frame)) != physical_frame)
++				continue;
++			if (pfn_to_section_nr(physical_frame) >= NR_MEM_SECTIONS)
++				continue;
++
++			ms = __pfn_to_section(physical_frame);
++			if (!(ms->section_mem_map & SECTION_HAS_MEM_MAP))
++				continue;
++
++			/*
++			 * Revelator fast-path: use is_free_buddy_page() as a
++			 * lock-free pre-hint (O(1) thanks to the tail encoding
++			 * written by set_buddy_order()).  The only
++			 * authoritative, race-free step is take_page_off_buddy()
++			 * which acquires zone->lock, verifies PageBuddy under
++			 * lock, removes the page from the free list, and breaks
++			 * down the surrounding block.  If the page was
++			 * concurrently allocated between the pre-hint and the
++			 * removal, take_page_off_buddy() returns false and we
++			 * fall back to the normal buddy allocator path.
++			 *
++			 * We restrict this path to order-0 (4 KB) pages because
++			 * this loop targets anonymous 4 KB allocations only.
++			 */
++			if (order != 0 || !is_free_buddy_page(new_page) ||
++			    PageReserved(new_page))
++				continue;
++
++			page = new_page;
++			alloc_gfp = gfp;
++			alloc_flags = alloc_flags & __GFP_ZERO;
++			if (!prepare_alloc_pages(gfp, order, preferred_nid,
++						 nodemask, &ac, &alloc_gfp,
++						 &alloc_flags))
++				continue;
++
++			alloc_flags |= alloc_flags_nofragment(
++				ac.preferred_zoneref->zone, gfp);
++
++			if (!take_page_off_buddy(page))
++				continue;
++
++			prep_new_page(page, order, alloc_gfp, alloc_flags);
++			get_page(page);
++
++			hit_allocs++;
++			hash_stats[i]++;
++			goto out;
++		}
++	}
++
++	/* =================================================================
++	 * SPOT contiguity-aware fast-path (CONFIG_SPOT_ALLOC)
++	 *
++	 * Mutually exclusive with CONFIG_REVELATOR_ALLOC at compile time.
++	 * The offset table maps each mm to a single VA->PA translation
++	 * offset.  On a hit, the exact target PFN is removed from buddy via
++	 * take_page_off_buddy(); on a miss we fall through to the normal
++	 * buddy allocator below.
++	 * ================================================================= */
++#ifdef CONFIG_SPOT_ALLOC
++	if (vaddr != 0 && is_anonymous) {
++		long spot_off = spot_lookup_offset(current->mm);
++
++		/* ------- first-fault placement (once per mm) ------- */
++		if (spot_off == LONG_MAX) {
++			unsigned long anchor = spot_next_fit_pfn(preferred_nid);
++			if (anchor) {
++				spot_off = (long)(vaddr >> PAGE_SHIFT) -
++					   (long)anchor;
++				spot_store_offset(current->mm, spot_off);
++			}
++		}
++
++		if (spot_off != LONG_MAX) {
++#if defined(CONFIG_TRANSPARENT_HUGEPAGE)
++			/* --- SPOT THP 2 MB path --- */
++			if (order == HPAGE_PMD_ORDER) {
++				unsigned long tgt_pfn;
++				struct alloc_context ac_thp = {};
++				gfp_t thp_gfp = gfp | __GFP_COMP;
++				unsigned int thp_flags = ALLOC_WMARK_LOW;
++
++				tgt_pfn = (unsigned long)((long)(vaddr >>
++								 PAGE_SHIFT) -
++							  spot_off);
++				tgt_pfn &= ~((unsigned long)(HPAGE_PMD_NR - 1));
++
++				if (tgt_pfn > 0xff && pfn_valid(tgt_pfn) &&
++				    PHYS_PFN(PFN_PHYS(tgt_pfn)) == tgt_pfn &&
++				    pfn_to_section_nr(tgt_pfn) <
++					    NR_MEM_SECTIONS) {
++					struct page *thp_page =
++						spot_take_thp_off_buddy(
++							tgt_pfn);
++					if (thp_page &&
++					    prepare_alloc_pages(
++						    thp_gfp, HPAGE_PMD_ORDER,
++						    preferred_nid, nodemask,
++						    &ac_thp, &thp_gfp,
++						    &thp_flags)) {
++						prep_new_page(thp_page,
++							      HPAGE_PMD_ORDER,
++							      thp_gfp,
++							      thp_flags);
++						get_page(thp_page);
++						page = thp_page;
++						goto out;
++					}
++				}
++			}
++#endif /* CONFIG_TRANSPARENT_HUGEPAGE */
++
++			/* --- SPOT 4 KB path --- */
++			if (order == 0) {
++				unsigned long tgt_pfn;
++
++				tgt_pfn = (unsigned long)((long)(vaddr >>
++								 PAGE_SHIFT) -
++							  spot_off);
++
++				if (tgt_pfn > 0xff &&
++				    PHYS_PFN(PFN_PHYS(tgt_pfn)) == tgt_pfn &&
++				    pfn_to_section_nr(tgt_pfn) <
++					    NR_MEM_SECTIONS) {
++					struct mem_section *ms =
++						__pfn_to_section(tgt_pfn);
++					if ((ms->section_mem_map &
++					     SECTION_HAS_MEM_MAP) &&
++					    pfn_valid(tgt_pfn)) {
++						struct page *tgt =
++							pfn_to_page(tgt_pfn);
++						if (is_free_buddy_page(tgt) &&
++						    !PageReserved(tgt)) {
++							alloc_gfp = gfp;
++							alloc_flags =
++								ALLOC_WMARK_LOW;
++							if (!prepare_alloc_pages(
++								    gfp, 0,
++								    preferred_nid,
++								    nodemask,
++								    &ac,
++								    &alloc_gfp,
++								    &alloc_flags))
++								goto spot_miss;
++							alloc_flags |= alloc_flags_nofragment(
++								ac.preferred_zoneref
++									->zone,
++								gfp);
++							if (take_page_off_buddy(
++								    tgt)) {
++								prep_new_page(
++									tgt, 0,
++									alloc_gfp,
++									alloc_flags);
++								get_page(tgt);
++								page = tgt;
++								goto out;
++							}
++						}
++					}
++				}
++			}
++		}
++spot_miss:;
++	}
++#endif /* CONFIG_SPOT_ALLOC */
+ 
+ 	/*
+-	 * There are several places where we assume that the order value is sane
+-	 * so bail out early if the request is out of bound.
++	 * Normal buddy allocator - always reached when Revelator/SPOT path
++	 * was skipped (vaddr == 0 or non-anonymous) or when all probes failed.
++	 *
++	 * Note: prepare_alloc_pages() re-initialises alloc_flags and ac, so
++	 * a partial Revelator/SPOT attempt that modified them does not affect
++	 * this path.
+ 	 */
+ 	if (WARN_ON_ONCE_GFP(order > MAX_PAGE_ORDER, gfp))
+ 		return NULL;
+@@ -4709,10 +5285,11 @@ out:
+ EXPORT_SYMBOL(__alloc_pages_noprof);
+ 
+ struct folio *__folio_alloc_noprof(gfp_t gfp, unsigned int order, int preferred_nid,
+-		nodemask_t *nodemask)
++		nodemask_t *nodemask, unsigned long vaddr, bool is_anonymous)
+ {
+ 	struct page *page = __alloc_pages_noprof(gfp | __GFP_COMP, order,
+-					preferred_nid, nodemask);
++					preferred_nid, nodemask, vaddr,
++					is_anonymous);
+ 	return page_rmappable_folio(page);
+ }
+ EXPORT_SYMBOL(__folio_alloc_noprof);
+@@ -6745,21 +7322,45 @@ void __offline_isolated_pages(unsigned l
+ 
+ /*
+  * This function returns a stable result only if called under zone lock.
++ * O(1) implementation: uses PageBuddy for heads and (head_pfn<<1)|1 tail
++ * encoding for tail pages of free buddy blocks.
+  */
+ bool is_free_buddy_page(const struct page *page)
+ {
+ 	unsigned long pfn = page_to_pfn(page);
++	unsigned long priv;
++	unsigned long head_pfn;
++	const struct page *head;
+ 	unsigned int order;
+ 
+-	for (order = 0; order < NR_PAGE_ORDERS; order++) {
+-		const struct page *head = page - (pfn & ((1 << order) - 1));
++	/* Fast path: page itself is a free-list head */
++	if (PageBuddy(page))
++		return true;
+ 
+-		if (PageBuddy(head) &&
+-		    buddy_order_unsafe(head) >= order)
+-			break;
+-	}
++	/*
++	 * Tail-encoding check: set_buddy_order() writes
++	 * (head_pfn << 1) | 1 into page->private of each tail
++	 * page.  bit0==1 distinguishes from order values that
++	 * are cleared to 0 on deallocation.
++	 */
++	priv = page_private(page);
++	if (!(priv & 1))
++		return false;
++	head_pfn = priv >> 1;
+ 
+-	return order <= MAX_PAGE_ORDER;
++	/*
++	 * page->private of a page that is *not* free belongs to its owner
++	 * (slab counters, swap entries, ...) and can look like a tail
++	 * encoding.  Only believe it if the head it names lies just below
++	 * this page and is a free block that actually spans this page.
++	 */
++	if (head_pfn >= pfn || pfn - head_pfn >= MAX_ORDER_NR_PAGES)
++		return false;
++	head = pfn_to_page(head_pfn);
++	if (!PageBuddy(head))
++		return false;
++	order = buddy_order_unsafe(head);
++	return order < NR_PAGE_ORDERS && pfn - head_pfn < (1UL << order);
+ }
+ EXPORT_SYMBOL(is_free_buddy_page);
+ 
+@@ -6804,36 +7405,62 @@ static void break_down_buddy_pages(struc
+ 
+ /*
+  * Take a page that will be marked as poisoned off the buddy allocator.
++ * O(1) head discovery: uses PageBuddy on heads and (head_pfn<<1)|1 tail
++ * encoding set by set_buddy_order() and cleared by __del_page_from_free_list().
+  */
+ bool take_page_off_buddy(struct page *page)
+ {
+ 	struct zone *zone = page_zone(page);
+ 	unsigned long pfn = page_to_pfn(page);
+ 	unsigned long flags;
+-	unsigned int order;
+ 	bool ret = false;
++	struct page *page_head;
++	unsigned int page_order;
+ 
+ 	spin_lock_irqsave(&zone->lock, flags);
+-	for (order = 0; order < NR_PAGE_ORDERS; order++) {
+-		struct page *page_head = page - (pfn & ((1 << order) - 1));
+-		int page_order = buddy_order(page_head);
+-
+-		if (PageBuddy(page_head) && page_order >= order) {
+-			unsigned long pfn_head = page_to_pfn(page_head);
+-			int migratetype = get_pfnblock_migratetype(page_head,
+-								   pfn_head);
+-
+-			del_page_from_free_list(page_head, zone, page_order,
+-						migratetype);
+-			break_down_buddy_pages(zone, page_head, page, 0,
+-						page_order, migratetype);
+-			SetPageHWPoisonTakenOff(page);
+-			ret = true;
+-			break;
+-		}
+-		if (page_count(page_head) > 0)
+-			break;
++
++	/* O(1) head discovery via tail encoding */
++	if (PageBuddy(page)) {
++		page_head = page;
++		page_order = buddy_order(page_head);
++	} else {
++		unsigned long priv = page_private(page);
++		unsigned long head_pfn;
++
++		if (!(priv & 1))
++			goto out_unlock;
++		head_pfn = priv >> 1;
++
++		/*
++		 * The page may not be free at all, in which case
++		 * page->private is its owner's data and only looks like a
++		 * tail encoding.  Under zone->lock, a page is free exactly
++		 * when a PageBuddy head just below it spans it.
++		 */
++		if (head_pfn >= pfn || pfn - head_pfn >= MAX_ORDER_NR_PAGES)
++			goto out_unlock;
++		page_head = pfn_to_page(head_pfn);
++
++		if (!PageBuddy(page_head))
++			goto out_unlock;
++		page_order = buddy_order(page_head);
++		if (pfn - head_pfn >= (1UL << page_order))
++			goto out_unlock;
+ 	}
++
++	{
++		unsigned long pfn_head = page_to_pfn(page_head);
++		int migratetype = get_pfnblock_migratetype(page_head,
++							   pfn_head);
++
++		del_page_from_free_list(page_head, zone, page_order,
++					migratetype);
++		break_down_buddy_pages(zone, page_head, page, 0,
++					page_order, migratetype);
++		SetPageHWPoisonTakenOff(page);
++		ret = true;
++	}
++out_unlock:
+ 	spin_unlock_irqrestore(&zone->lock, flags);
+ 	return ret;
+ }
+diff --git a/mm/shmem.c b/mm/shmem.c
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -1622,7 +1622,7 @@ static struct folio *shmem_alloc_hugefol
+ 	struct page *page;
+ 
+ 	mpol = shmem_get_pgoff_policy(info, index, HPAGE_PMD_ORDER, &ilx);
+-	page = alloc_pages_mpol(gfp, HPAGE_PMD_ORDER, mpol, ilx, numa_node_id());
++	page = alloc_pages_mpol(gfp, HPAGE_PMD_ORDER, mpol, ilx, numa_node_id(), 0);
+ 	mpol_cond_put(mpol);
+ 
+ 	return page_rmappable_folio(page);
+@@ -1636,7 +1636,7 @@ static struct folio *shmem_alloc_folio(g
+ 	struct page *page;
+ 
+ 	mpol = shmem_get_pgoff_policy(info, index, 0, &ilx);
+-	page = alloc_pages_mpol(gfp, 0, mpol, ilx, numa_node_id());
++	page = alloc_pages_mpol(gfp, 0, mpol, ilx, numa_node_id(), 0);
+ 	mpol_cond_put(mpol);
+ 
+ 	return (struct folio *)page;
+diff --git a/mm/swap_state.c b/mm/swap_state.c
+--- a/mm/swap_state.c
++++ b/mm/swap_state.c
+@@ -468,7 +468,7 @@ struct folio *__read_swap_cache_async(sw
+ 		 * cause any racers to loop around until we add it to cache.
+ 		 */
+ 		folio = (struct folio *)alloc_pages_mpol(gfp_mask, 0,
+-						mpol, ilx, numa_node_id());
++						mpol, ilx, numa_node_id(), 0);
+ 		if (!folio)
+                         goto fail_put_swap;
+ 
+diff --git a/mm/userfaultfd.c b/mm/userfaultfd.c
+--- a/mm/userfaultfd.c
++++ b/mm/userfaultfd.c
+@@ -251,7 +251,7 @@ static int mfill_atomic_pte_copy(pmd_t *
+ 	if (!*foliop) {
+ 		ret = -ENOMEM;
+ 		folio = vma_alloc_folio(GFP_HIGHUSER_MOVABLE, 0, dst_vma,
+-					dst_addr, false);
++					dst_addr, false, false);
+ 		if (!folio)
+ 			goto out;
+ 
+@@ -320,7 +320,7 @@ static int mfill_atomic_pte_zeroed_folio
+ 	struct folio *folio;
+ 	int ret = -ENOMEM;
+ 
+-	folio = vma_alloc_zeroed_movable_folio(dst_vma, dst_addr);
++	folio = vma_alloc_zeroed_movable_folio(dst_vma, dst_addr,false);
+ 	if (!folio)
+ 		return ret;
+ 

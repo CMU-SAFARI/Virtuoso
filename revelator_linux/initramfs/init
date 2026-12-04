@@ -1,0 +1,129 @@
+#!/bin/sh
+mount -t proc none /proc
+mount -t sysfs none /sys
+mount -t devtmpfs none /dev 2>/dev/null || mount -t tmpfs none /dev
+mkdir -p /dev/pts
+mount -t devpts none /dev/pts 2>/dev/null || true
+
+# Mount debugfs so the revelator ring-buffer exporter is accessible
+mkdir -p /sys/kernel/debug
+mount -t debugfs none /sys/kernel/debug
+echo 'debugfs mounted at /sys/kernel/debug'
+
+# Mount the QEMU 9p host-share for writing results back to the host
+mkdir -p /mnt/hostresults
+if mount -t 9p -o trans=virtio,version=9p2000.L hostresults /mnt/hostresults 2>/dev/null; then
+    echo '9p host-share mounted at /mnt/hostresults'
+    HOSTRESULTS_OK=1
+else
+    echo 'WARNING: 9p host-share mount FAILED – CSV will not be persisted to host'
+    HOSTRESULTS_OK=0
+fi
+
+# Parse revelator_out=<filename> from kernel command line (default: anon_fault_latencies.csv)
+OUTNAME=$(cat /proc/cmdline | tr ' ' '\n' | grep '^revelator_out=' | cut -d= -f2)
+OUTNAME=${OUTNAME:-anon_fault_latencies.csv}
+echo "Output CSV filename: $OUTNAME"
+
+# Set Transparent Hugepage runtime policy from kernel command line.
+# The kernel boot param transparent_hugepage= sets the initial policy, but
+# we also enforce it here via sysfs to be deterministic regardless of
+# compile-time THP defaults.
+THP_POLICY=$(cat /proc/cmdline | tr ' ' '\n' | grep '^transparent_hugepage=' | cut -d= -f2)
+THP_POLICY=${THP_POLICY:-never}
+THP_SYSFS=/sys/kernel/mm/transparent_hugepage/enabled
+if [ -f "$THP_SYSFS" ]; then
+    echo "$THP_POLICY" > "$THP_SYSFS"
+    echo "THP enabled policy set to: $(cat $THP_SYSFS)"
+    # Also set defrag to match
+    THP_DEFRAG=/sys/kernel/mm/transparent_hugepage/defrag
+    if [ -f "$THP_DEFRAG" ]; then
+        if [ "$THP_POLICY" = "always" ]; then
+            echo always > "$THP_DEFRAG"
+        else
+            echo never > "$THP_DEFRAG"
+        fi
+    fi
+else
+    echo 'THP sysfs not available (THP compiled out) – no policy to set'
+fi
+
+echo '=============================='
+echo 'Revelator kernel booted OK'
+echo '=============================='
+echo ''
+
+echo "MemFree at start: $(grep MemFree /proc/meminfo | tr -s ' ' | cut -d' ' -f2) kB"
+
+# --- Fragmentation daemon: only for 4KB allocator configs (THP=never) ---
+FRAG_PID=""
+if [ "$THP_POLICY" = "never" ]; then
+    echo 'Starting fragmentation daemon to create memory pressure...'
+    /bin/frag_daemon &
+    FRAG_PID=$!
+    # Give the daemon time to allocate + fragment memory
+    sleep 2
+    echo "Fragmentation daemon running (PID $FRAG_PID)"
+else
+    echo 'Skipping fragmentation daemon (THP enabled)'
+fi
+echo ''
+
+echo 'Starting page-fault stress test...'
+/bin/stress_test
+RET=$?
+
+if [ $RET -eq 0 ]; then
+    echo ''
+    echo '=============================='
+    echo 'STRESS TEST: OK'
+    echo '=============================='
+else
+    echo ''
+    echo '=============================='
+    echo 'STRESS TEST: FAILED (exit='$RET')'
+    echo '=============================='
+fi
+
+# Dump the per-fault ring-buffer CSV from debugfs to the 9p host share
+DEBUGFS_CSV=/sys/kernel/debug/revelator/anon_faults_csv
+if [ -f "$DEBUGFS_CSV" ]; then
+    echo 'Exporting anon-fault latency CSV from ring buffer...'
+    if [ "$HOSTRESULTS_OK" = "1" ]; then
+        cat "$DEBUGFS_CSV" > /mnt/hostresults/"$OUTNAME"
+        ROWS=$(wc -l < /mnt/hostresults/"$OUTNAME" 2>/dev/null || echo '?')
+        echo "CSV written to host: /mnt/hostresults/$OUTNAME ($ROWS lines)"
+    else
+        echo 'Skipping CSV export (9p mount unavailable)'
+    fi
+else
+    echo 'WARNING: debugfs file not found at '"$DEBUGFS_CSV"
+    echo '  (was revelator_init() called? check dmesg for revelator: messages)'
+fi
+
+sync
+
+# Stop the fragmentation daemon
+if [ -n "$FRAG_PID" ]; then
+    kill $FRAG_PID 2>/dev/null
+    wait $FRAG_PID 2>/dev/null
+    echo "Fragmentation daemon stopped"
+fi
+
+echo "MemFree at end:   $(grep MemFree /proc/meminfo | tr -s ' ' | cut -d' ' -f2) kB"
+
+echo 'Kernel messages mentioning revelator:'
+dmesg | grep -E 'revelator:' | tail -10
+
+# Sanity check: surface any kernel splat that happened during the run.
+SPLAT='(^|[^A-Z])BUG:|WARNING:|Oops|Call Trace|list_del corruption'
+if dmesg | grep -qE "$SPLAT"; then
+    echo 'KERNEL PROBLEMS DETECTED:'
+    dmesg | grep -E -A12 "$SPLAT" | head -60
+else
+    echo 'Kernel log clean (no BUG/WARNING/Oops).'
+fi
+
+echo 'Init complete. Powering off.'
+poweroff -f 2>/dev/null || echo o > /proc/sysrq-trigger
+

@@ -35,6 +35,12 @@ the speculation engine in SystemVerilog, standalone and integrated into the BOOM
 out-of-order core. It is independent of the simulation artifact and is not needed to
 reproduce the paper's results.
 
+And a **Linux prototype** in [`revelator_linux/`](revelator_linux/README.md): a patch
+against Linux 6.10.8 that implements the hash-based allocator in the kernel's page
+allocator (with a SpOT port as a comparison point), plus scripts that build the kernel
+variants, run them under QEMU/KVM and measure anonymous page-fault latency. It is also
+independent of the simulation artifact.
+
 > The TRAIL TLB prefetcher's *implementation* is still on this branch, because
 > Revelator shares its MimicOS and memory-management infrastructure. TRAIL's
 > artifact-evaluation harness is not: that lives on the `trail-artifact-release`
@@ -48,6 +54,7 @@ reproduce the paper's results.
 - [Revelator code walkthrough](docs/revelator_walkthrough.html)
 - [Revelator component map](docs/revelator.md)
 - [Revelator RTL proof-of-concept](revelator_rtl/README.md)
+- [Revelator Linux prototype](revelator_linux/README.md)
 - [Key Features](#key-features)
 - [Repository Structure](#repository-structure)
 - [Prerequisites](#prerequisites)
@@ -189,6 +196,7 @@ Virtuoso/
 │   └── ramulator2_mimicos.patch     # The patch file
 │
 ├── revelator_rtl/               # Revelator RTL proof-of-concept (standalone + BOOM integration)
+├── revelator_linux/             # Revelator Linux 6.10.8 prototype (kernel patch + QEMU scripts)
 ├── vma_infer/                   # VMA inference tool (infers VMAs from traces)
 ├── tools/                       # Analysis and mini-simulation tools
 └── docs/                        # Documentation
